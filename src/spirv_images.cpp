@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -58,7 +59,8 @@ ImageRewrite invalid(std::string message) {
 
 } // namespace
 
-ImageRewrite rewriteHalfImageTypes(std::span<const uint32_t> code, bool driverCompatibility) {
+ImageRewrite rewriteHalfImageTypes(std::span<const uint32_t> code, bool driverCompatibility,
+                                   bool cooperativeMatrixMaintenance1, bool fsr3FormatCompatibility) {
     if (code.size() < 5 || code[0] != spv::MagicNumber || !code[3] || code[4])
         return invalid("invalid SPIR-V header");
     std::vector<Instruction> instructions;
@@ -93,18 +95,95 @@ ImageRewrite rewriteHalfImageTypes(std::span<const uint32_t> code, bool driverCo
     for (const auto& i : instructions)
         if (i.op() == Op::OpTypeImage && halves.contains(i.words[2])) hasHalfImages = true;
 
+    std::unordered_set<uint32_t> deadImages;
+    if (driverCompatibility) {
+        for (const auto& i : instructions) {
+            if (i.op() != Op::OpVariable || i.words.size() != 4 ||
+                i.words[3] != uint32_t(spv::StorageClass::Function) || !types.contains(i.type)) continue;
+            const auto& pointer = *types.at(i.type);
+            if (pointer.op() == Op::OpTypePointer && types.contains(pointer.words[3]) &&
+                types.at(pointer.words[3])->op() == Op::OpTypeImage) deadImages.insert(i.result);
+        }
+        // Storing an opaque image handle is invalid in Vulkan. A function local
+        // used only as the destination of plain stores can be removed with them.
+        for (const auto& i : instructions)
+            for (auto offset : i.references)
+                if (!(offset == 1 && (i.op() == Op::OpName ||
+                                    (i.op() == Op::OpStore && i.words.size() == 3))))
+                    deadImages.erase(i.words[offset]);
+    }
+    const auto removeDeadImage = [&](const Instruction& i) {
+        return (i.op() == Op::OpVariable && deadImages.contains(i.result)) ||
+               ((i.op() == Op::OpStore || i.op() == Op::OpName) && deadImages.contains(i.words[1]));
+    };
+
+    constexpr auto nvConversions = uint32_t(spv::Capability::CooperativeMatrixConversionsNV);
+    constexpr auto extConversions = uint32_t(spv::Capability::CooperativeMatrixConversionsEXT);
+    constexpr std::string_view nvMatrix2 = "SPV_NV_cooperative_matrix2";
+    constexpr char extMaintenance1[] = "SPV_EXT_cooperative_matrix_maintenance1";
+    const auto hasExtension = [](const Instruction& i, std::string_view name) {
+        return i.op() == Op::OpExtension && name == reinterpret_cast<const char*>(i.words.data() + 1);
+    };
+    // These SDK modules use the NV extension only for matrix conversions.
+    // Keep modules with other NV operations or capabilities on their original path.
+    const bool promoteConversions = cooperativeMatrixMaintenance1 && capabilities.contains(nvConversions) &&
+        std::any_of(instructions.begin(), instructions.end(), [&](const auto& i) { return hasExtension(i, nvMatrix2); }) &&
+        !std::any_of(instructions.begin(), instructions.end(), [](const auto& i) {
+            if (i.op() == Op::OpCooperativeMatrixTransposeNV) return true;
+            if (i.op() != Op::OpCapability) return false;
+            switch (static_cast<spv::Capability>(i.words[1])) {
+            case spv::Capability::CooperativeMatrixReductionsNV:
+            case spv::Capability::CooperativeMatrixPerElementOperationsNV:
+            case spv::Capability::CooperativeMatrixTensorAddressingNV:
+            case spv::Capability::CooperativeMatrixBlockLoadsNV:
+                return true;
+            default:
+                return false;
+            }
+        });
+    const bool hasExtMaintenance1 = promoteConversions && std::any_of(instructions.begin(), instructions.end(),
+        [&](const auto& i) { return hasExtension(i, extMaintenance1); });
+    const auto emitInstruction = [&](std::vector<uint32_t>& output, const Instruction& i) {
+        if (removeDeadImage(i)) return;
+        if (promoteConversions && i.op() == Op::OpCapability && i.words[1] == nvConversions) {
+            if (!capabilities.contains(extConversions)) emit(output, Op::OpCapability, {extConversions});
+        } else if (promoteConversions && hasExtension(i, nvMatrix2)) {
+            if (hasExtMaintenance1) return;
+            constexpr size_t count = 1 + (sizeof(extMaintenance1) + sizeof(uint32_t) - 1) / sizeof(uint32_t);
+            const size_t start = output.size();
+            output.resize(start + count);
+            output[start] = (uint32_t(count) << 16) | uint32_t(Op::OpExtension);
+            std::memcpy(output.data() + start + 1, extMaintenance1, sizeof(extMaintenance1));
+        } else {
+            output.insert(output.end(), i.words.begin(), i.words.end());
+        }
+    };
+
     std::unordered_set<uint32_t> formatless;
     if (driverCompatibility) {
         // The driver's postpass declares this UNORM recurrent-state image as
-        // Rgba32f. Let the bound view supply conversion instead. Keep this workaround
-        // scoped to the observed resource; never strip formats from ordinary shaders.
+        // Rgba32f. SDK FSR 3 also shares type declarations across bindings with
+        // different view formats. For those types, use the format of the actual view.
+        constexpr std::string_view fsr3Images[] = {
+            "rw_accumulation", "rw_current_luma", "rw_dilated_motion_vectors", "rw_dilated_reactive_masks",
+            "rw_farthest_depth", "rw_farthest_depth_mip1", "rw_internal_upscaled_color", "rw_luma_history",
+            "rw_luma_instability", "rw_new_locks", "rw_shading_change", "rw_spd_mip0", "rw_spd_mip1",
+            "rw_spd_mip2", "rw_spd_mip3", "rw_spd_mip4", "rw_spd_mip5", "rw_upscaled_output",
+        };
         for (const auto& i : instructions) {
-            if (i.op() != Op::OpName || std::strcmp(reinterpret_cast<const char*>(i.words.data() + 2), "rw_recurrent_0")) continue;
+            if (i.op() != Op::OpName) continue;
+            const std::string_view name = reinterpret_cast<const char*>(i.words.data() + 2);
+            const bool fsr3Image = fsr3FormatCompatibility &&
+                std::ranges::find(fsr3Images, name) != std::end(fsr3Images);
+            if (!fsr3Image && name != "rw_recurrent_0") continue;
             if (!valueTypes.contains(i.words[1]) || !types.contains(valueTypes.at(i.words[1]))) continue;
             const auto& pointer = *types.at(valueTypes.at(i.words[1]));
             if (pointer.op() != Op::OpTypePointer || !types.contains(pointer.words[3])) continue;
             const auto& image = *types.at(pointer.words[3]);
-            if (image.op() == Op::OpTypeImage && image.words[7] == 2 && image.words[8] == uint32_t(spv::ImageFormat::Rgba32f))
+            if (image.op() != Op::OpTypeImage || image.words[7] != 2) continue;
+            const auto format = static_cast<spv::ImageFormat>(image.words[8]);
+            if (format == spv::ImageFormat::Rgba32f ||
+                (fsr3Image && (format == spv::ImageFormat::R32f || format == spv::ImageFormat::Rg32f)))
                 formatless.insert(image.result);
         }
     }
@@ -125,7 +204,12 @@ ImageRewrite rewriteHalfImageTypes(std::span<const uint32_t> code, bool driverCo
                 paddedWrites.insert(i.words[3]);
         }
     }
-    if (!hasHalfImages && formatless.empty() && paddedWrites.empty()) return {};
+    if (!hasHalfImages && formatless.empty() && paddedWrites.empty()) {
+        if (deadImages.empty() && !promoteConversions) return {};
+        ImageRewrite output{ImageRewriteStatus::Rewritten, {code.begin(), code.begin() + 5}, {}};
+        for (const auto& i : instructions) emitInstruction(output.words, i);
+        return output;
+    }
 
     // Keep generated IDs below SPIR-V's maximum bound and guard hostile input overflow.
     uint32_t next = code[3];
@@ -247,7 +331,7 @@ ImageRewrite rewriteHalfImageTypes(std::span<const uint32_t> code, bool driverCo
             }
             output.words.insert(output.words.end(), i.words.begin(), i.words.end());
         } else {
-            output.words.insert(output.words.end(), i.words.begin(), i.words.end());
+            emitInstruction(output.words, i);
         }
     }
     if (!vectorsAdded) output.words.insert(output.words.end(), newVectors.begin(), newVectors.end());
