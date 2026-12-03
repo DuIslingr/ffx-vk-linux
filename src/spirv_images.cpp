@@ -60,7 +60,7 @@ ImageRewrite invalid(std::string message) {
 } // namespace
 
 ImageRewrite rewriteHalfImageTypes(std::span<const uint32_t> code, bool driverCompatibility,
-                                   bool cooperativeMatrixMaintenance1) {
+                                   bool cooperativeMatrixMaintenance1, bool fsr3FormatCompatibility) {
     if (code.size() < 5 || code[0] != spv::MagicNumber || !code[3] || code[4])
         return invalid("invalid SPIR-V header");
     std::vector<Instruction> instructions;
@@ -162,15 +162,28 @@ ImageRewrite rewriteHalfImageTypes(std::span<const uint32_t> code, bool driverCo
     std::unordered_set<uint32_t> formatless;
     if (driverCompatibility) {
         // The driver's postpass declares this UNORM recurrent-state image as
-        // Rgba32f. Let the bound view supply conversion instead. Keep this workaround
-        // scoped to the observed resource; never strip formats from ordinary shaders.
+        // Rgba32f. SDK FSR 3 also shares type declarations across bindings with
+        // different view formats. For those types, use the format of the actual view.
+        constexpr std::string_view fsr3Images[] = {
+            "rw_accumulation", "rw_current_luma", "rw_dilated_motion_vectors", "rw_dilated_reactive_masks",
+            "rw_farthest_depth", "rw_farthest_depth_mip1", "rw_internal_upscaled_color", "rw_luma_history",
+            "rw_luma_instability", "rw_new_locks", "rw_shading_change", "rw_spd_mip0", "rw_spd_mip1",
+            "rw_spd_mip2", "rw_spd_mip3", "rw_spd_mip4", "rw_spd_mip5", "rw_upscaled_output",
+        };
         for (const auto& i : instructions) {
-            if (i.op() != Op::OpName || std::strcmp(reinterpret_cast<const char*>(i.words.data() + 2), "rw_recurrent_0")) continue;
+            if (i.op() != Op::OpName) continue;
+            const std::string_view name = reinterpret_cast<const char*>(i.words.data() + 2);
+            const bool fsr3Image = fsr3FormatCompatibility &&
+                std::ranges::find(fsr3Images, name) != std::end(fsr3Images);
+            if (!fsr3Image && name != "rw_recurrent_0") continue;
             if (!valueTypes.contains(i.words[1]) || !types.contains(valueTypes.at(i.words[1]))) continue;
             const auto& pointer = *types.at(valueTypes.at(i.words[1]));
             if (pointer.op() != Op::OpTypePointer || !types.contains(pointer.words[3])) continue;
             const auto& image = *types.at(pointer.words[3]);
-            if (image.op() == Op::OpTypeImage && image.words[7] == 2 && image.words[8] == uint32_t(spv::ImageFormat::Rgba32f))
+            if (image.op() != Op::OpTypeImage || image.words[7] != 2) continue;
+            const auto format = static_cast<spv::ImageFormat>(image.words[8]);
+            if (format == spv::ImageFormat::Rgba32f ||
+                (fsr3Image && (format == spv::ImageFormat::R32f || format == spv::ImageFormat::Rg32f)))
                 formatless.insert(image.result);
         }
     }

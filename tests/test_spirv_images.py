@@ -143,6 +143,24 @@ def main():
         assert original.read_bytes() == output.read_bytes()
         print("PASS valid image shader is unchanged")
 
+        fsr3 = valid.replace("Rgba16f", "Rgba32f").replace(
+            "OpDecorate %source DescriptorSet 0",
+            'OpName %target "rw_upscaled_output"\nOpDecorate %source DescriptorSet 0',
+        )
+        source.write_text(fsr3)
+        run("spirv-as", "--target-env", "spv1.5", str(source), "-o", str(original))
+        run(str(executable), str(original), str(output), "--driver")
+        assert original.read_bytes() == output.read_bytes()
+        run(str(executable), str(original), str(output), "--fsr3")
+        run("spirv-val", "--target-env", "vulkan1.2", str(output))
+        disassembly = run("spirv-dis", str(output)).stdout
+        assert "OpTypeImage %float 2D 0 0 0 2 Unknown" in disassembly
+        assert "OpCapability StorageImageReadWithoutFormat" in disassembly
+        assert "OpCapability StorageImageWriteWithoutFormat" in disassembly
+        run(str(executable), str(output), str(again), "--fsr3")
+        assert again.read_bytes() == output.read_bytes()
+        print("PASS FSR 3 output uses formatless access with its shared image type")
+
         dead_local = valid.replace("%main = OpFunction", "%localptr = OpTypePointer Function %halfimage\n%main = OpFunction")
         dead_local = dead_local.replace("%entry = OpLabel", "%entry = OpLabel\n%dead = OpVariable %localptr Function")
         dead_local = dead_local.replace("%texel =", "OpStore %dead %input\n%texel =")
