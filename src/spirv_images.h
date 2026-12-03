@@ -24,6 +24,9 @@ struct ImageRewrite {
 // driverCompatibility additionally repairs the driver provider's short storage-image
 // writes and its recurrent image's mismatched format declaration. That path requires
 // shaderStorageImageReadWithoutFormat and shaderStorageImageWriteWithoutFormat enabled.
-ImageRewrite rewriteHalfImageTypes(std::span<const uint32_t> code, bool driverCompatibility = false);
+// With cooperativeMatrixMaintenance1 enabled on the logical device, use its
+// bidirectional conversion capability for SDK shaders declaring the NV capability.
+ImageRewrite rewriteHalfImageTypes(std::span<const uint32_t> code, bool driverCompatibility = false,
+                                   bool cooperativeMatrixMaintenance1 = false);
 
 } // namespace ffxvk

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cwchar>
 #include <string>
@@ -131,7 +132,37 @@ int main(int argc, char** argv) {
         extensions.push_back(VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME);
         coherent.pNext = f13.pNext; f13.pNext = &coherent;
     }
+    VkPhysicalDeviceShaderFloat8FeaturesEXT float8{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT};
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR matrix{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+    if (supports(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
+        extensions.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+        matrix.pNext = f13.pNext;
+        f13.pNext = &matrix;
+    }
+    if (supports(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME)) {
+        extensions.push_back(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
+        float8.pNext = f13.pNext;
+        f13.pNext = &float8;
+    }
+    VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT maintenance{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_MAINTENANCE_1_FEATURES_EXT};
+    const bool hasMaintenance = supports(VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME);
+    if (hasMaintenance) {
+        maintenance.pNext = f13.pNext;
+        f13.pNext = &maintenance;
+    }
     vkGetPhysicalDeviceFeatures2(gpu, &feats);
+    const bool useMaintenance = hasMaintenance && maintenance.cooperativeMatrixConversions;
+    if (useMaintenance) {
+        extensions.push_back(VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME);
+    } else if (hasMaintenance) {
+        f13.pNext = maintenance.pNext;
+    }
+    std::printf("Device features: cooperativeMatrix=%u shaderFloat8=%u shaderFloat8CooperativeMatrix=%u cooperativeMatrixMaintenance1Conversions=%u\n",
+                matrix.cooperativeMatrix, float8.shaderFloat8, float8.shaderFloat8CooperativeMatrix,
+                unsigned(useMaintenance));
     float priority = 1;
     VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     q.queueFamilyIndex = family; q.queueCount = 1; q.pQueuePriorities = &priority;
@@ -140,6 +171,10 @@ int main(int argc, char** argv) {
     dci.enabledExtensionCount = uint32_t(extensions.size()); dci.ppEnabledExtensionNames = extensions.data();
     if (VkResult r = vkCreateDevice(gpu, &dci, nullptr, &vk.device); r != VK_SUCCESS) {
         std::fprintf(stderr, "no device (%d)\n", r); return 1;
+    }
+    if (setenv("FFXVK_COOPMAT_MAINTENANCE1", useMaintenance ? "1" : "0", 1) != 0) {
+        std::perror("setenv FFXVK_COOPMAT_MAINTENANCE1");
+        return 1;
     }
     if (ffxvkLoad(directory) != 0) { std::fprintf(stderr, "ffxvkLoad: %s\n", ffxvkError()); return 1; }
     std::printf("AMD's DLL loaded\n");

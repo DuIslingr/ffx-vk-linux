@@ -285,7 +285,10 @@ __attribute__((ms_abi)) VkResult msCreateImage(VkDevice device, const VkImageCre
 __attribute__((ms_abi)) VkResult msCreateShaderModule(VkDevice device,
         const VkShaderModuleCreateInfo* info, const VkAllocationCallbacks* allocator, VkShaderModule* out) {
     if (!info || !info->pCode || info->codeSize % sizeof(uint32_t)) return VK_ERROR_INVALID_SHADER_NV;
-    auto rewritten = rewriteHalfImageTypes({info->pCode, info->codeSize / sizeof(uint32_t)}, true);
+    // The host opts in after enabling cooperativeMatrixConversions on the logical device.
+    const char* maintenance = std::getenv("FFXVK_COOPMAT_MAINTENANCE1");
+    auto rewritten = rewriteHalfImageTypes({info->pCode, info->codeSize / sizeof(uint32_t)}, true,
+                                           maintenance && std::strcmp(maintenance, "1") == 0);
     if (rewritten.status == ImageRewriteStatus::Invalid) {
         std::fprintf(stderr, "ffx-vk-linux: shader normalization failed: %s\n", rewritten.error.c_str());
         return VK_ERROR_INVALID_SHADER_NV;
