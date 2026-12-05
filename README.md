@@ -22,14 +22,43 @@ the probe reject that fallback.
 ## Build
 
 Dependencies: CMake 3.20+, a C++20 x86-64 compiler supporting `ms_abi`, Python 3,
-Vulkan headers/loader and `vk.xml`, OpenSSL, libdrm with libdrm_amdgpu, SPIRV-Tools
-and SPIR-V headers. `spirv-as` and `spirv-val` enable the shader regression tests.
+Vulkan headers/loader and `vk.xml`, and the headers of OpenSSL (1.1.1 or later) and of
+libdrm with libdrm_amdgpu. SPIRV-Tools v2026.4 and its SPIRV-Headers are git submodules
+(`git submodule update --init`), built into the library; without them a system
+`libSPIRV-Tools.a` is used, else the shared library (see below). `spirv-as` and `spirv-val`
+enable the shader regression tests.
 
 ```sh
+git submodule update --init
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
+
+## Requirements at run time
+
+One build of `libffx_vk_linux.so` runs on x86-64 Linux with **glibc 2.31 or later** (Ubuntu
+20.04, Debian 11, Fedora 32, SteamOS 3 and newer), whatever glibc built it. Its needed
+libraries are only `libc.so.6`, `libm.so.6`, `libdl.so.2`, `libpthread.so.0`, `libgcc_s.so.1`
+and the dynamic linker; it exports only AMD's FSR API and `ffxvk*`, and has no RPATH. The rest
+is loaded when it is used, by soname:
+
+| Library | Needed for | Without it |
+|---|---|---|
+| `libvulkan.so.1` | everything | nothing works |
+| `libdrm.so.2`, `libdrm_amdgpu.so.1` | telling AMD's DLLs an AMD GPU's family | the DLLs offer FSR 3, not FSR 4 |
+| `libcrypto.so.4`, `.so.3` or `.so.1.1` (OpenSSL 4.x, 3.x, 1.1.1) | the signature checks `amdvkffx64.dll` makes of the SDK DLLs (the SDK DLLs alone make none) | the driver DLL declines, and the SDK DLL's own FSR 4 is used |
+
+`FFXVK_LIBCRYPTO` (a soname or a path) is tried before those. This is the default build
+(`FFXVK_PORTABLE`, on with glibc): libstdc++ and SPIRV-Tools are linked in, and the glibc
+functions that newer glibcs give newer symbol versions (the pthread and dl functions in 2.34,
+`stat` in 2.33, C23's `strtol` in 2.38, `sqrtf` in 2.43, ...) are bound to the versions glibc
+2.31 has, which newer glibcs keep (`src/glibc_compat.cpp`). `tools/check_portability.py`, run by
+CTest, fails a build that needs more. Checked: the release build on glibc 2.44 with OpenSSL
+4.1.1; on glibc 2.37 (PikaOS 23.04, Mesa 23.1.4 RADV) the probe runs FSR 4.1.2; on glibc 2.31
+(the Steam Linux Runtime 3.0 "sniper" libraries) the library loads the AMD DLLs and the
+signature checks pass with OpenSSL 1.1.1w; the checks give the same result as with OpenSSL
+4.1.1 for every one-byte change of a signed DLL with OpenSSL 3.0.8, 3.5.10 and 1.1.1w too.
 
 ## Run
 

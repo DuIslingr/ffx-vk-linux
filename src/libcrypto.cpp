@@ -43,7 +43,7 @@ const Crypto* load() {
         return &c;   // (kept loaded for the life of the process)
     }
     std::fprintf(stderr, "ffx-vk-linux: no OpenSSL libcrypto (libcrypto.so.4, .so.3 or .so.1.1) found: "
-                         "the AMD DLLs' signatures cannot be checked, and AMD's SDK refuses unchecked DLLs\n");
+                         "the SDK DLLs' signatures cannot be checked, so amdvkffx64.dll declines to serve them\n");
     return nullptr;
 }
 } // namespace

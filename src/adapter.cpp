@@ -46,7 +46,7 @@ const Drm* drm() {
             if (d.getDevices && d.freeDevices && d.initialize && d.queryGpuInfo && d.deinitialize) return &d;
         }
         std::fprintf(stderr, "ffx-vk-linux: libdrm.so.2 and libdrm_amdgpu.so.1 not found: AMD's DLLs cannot be told the GPU's family, "
-                             "which their FSR 4 needs\n");
+                             "so they offer FSR 3, not FSR 4\n");
         return nullptr;
     }();
     return loaded;
