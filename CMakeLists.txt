@@ -9,7 +9,9 @@ endif()
 
 find_package(Vulkan REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
+# OpenSSL: headers only (1.1.1, 3.x or 4.x); libcrypto is loaded at run time by soname (src/libcrypto.cpp)
 find_package(OpenSSL REQUIRED)
+get_target_property(OPENSSL_HEADERS OpenSSL::Crypto INTERFACE_INCLUDE_DIRECTORIES)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(DRM REQUIRED IMPORTED_TARGET libdrm libdrm_amdgpu)
 find_library(SPIRV_TOOLS_LIBRARY NAMES SPIRV-Tools REQUIRED)
@@ -25,11 +27,13 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/vk_thunks.inc
     COMMENT "Vulkan thunks from vk.xml")
 
 add_library(ffx_vk_linux SHARED
-    src/pe.cpp src/teb.cpp src/win32.cpp src/win32_runtime.cpp src/win32_security.cpp
+    src/pe.cpp src/teb.cpp src/win32.cpp src/win32_runtime.cpp src/win32_security.cpp src/libcrypto.cpp
     src/adapter.cpp src/spirv_images.cpp src/vk_thunks.cpp src/ffxvk.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/vk_thunks.inc)
-target_include_directories(ffx_vk_linux PUBLIC include third_party/ffx/api/include third_party/ffx/upscalers/include PRIVATE src ${CMAKE_CURRENT_BINARY_DIR})
-target_link_libraries(ffx_vk_linux PUBLIC Vulkan::Headers PRIVATE ${CMAKE_DL_LIBS} pthread OpenSSL::Crypto ${SPIRV_TOOLS_LIBRARY} PkgConfig::DRM)
+target_include_directories(ffx_vk_linux PUBLIC include third_party/ffx/api/include third_party/ffx/upscalers/include PRIVATE src ${CMAKE_CURRENT_BINARY_DIR} ${OPENSSL_HEADERS})
+target_link_libraries(ffx_vk_linux PUBLIC Vulkan::Headers PRIVATE ${CMAKE_DL_LIBS} pthread ${SPIRV_TOOLS_LIBRARY} PkgConfig::DRM)
+# every symbol resolved at link time: a call to libcrypto that bypasses src/libcrypto.cpp fails here
+target_link_options(ffx_vk_linux PRIVATE -Wl,--no-undefined)
 set_target_properties(ffx_vk_linux PROPERTIES CXX_VISIBILITY_PRESET hidden)
 target_compile_options(ffx_vk_linux PRIVATE -Wall -Wno-attributes -Wno-deprecated-declarations)
 
@@ -61,9 +65,9 @@ if(BUILD_TESTING)
     target_compile_options(runtime_checks PRIVATE -UNDEBUG)
     add_test(NAME windows_runtime COMMAND runtime_checks)
 
-    add_executable(security_checks tests/win32_security.cpp src/win32_security.cpp)
-    target_include_directories(security_checks PRIVATE src)
-    target_link_libraries(security_checks PRIVATE OpenSSL::Crypto)
+    add_executable(security_checks tests/win32_security.cpp src/win32_security.cpp src/libcrypto.cpp)
+    target_include_directories(security_checks PRIVATE src ${OPENSSL_HEADERS})
+    target_link_libraries(security_checks PRIVATE ${CMAKE_DL_LIBS})
     add_test(NAME windows_security COMMAND security_checks)
 
     add_executable(spirv_rewrite_checks tests/spirv_rewrite.cpp src/spirv_images.cpp)

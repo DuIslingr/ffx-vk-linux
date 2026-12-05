@@ -2,22 +2,7 @@
 #include "teb.h"
 #include "win32.h"
 
-#include <openssl/bn.h>
-#include <openssl/core_names.h>
-#include <openssl/evp.h>
-#include <openssl/pkcs7.h>
-#include <openssl/x509.h>
-
-namespace {
-// an ASN1_STRING's length: ASN1_STRING_get_length from OpenSSL 4.1 (ASN1_STRING_length deprecated there), else the old one
-int asn1Length(const ASN1_STRING* s) {
-#if OPENSSL_VERSION_NUMBER >= 0x40100000L
-    return ASN1_STRING_get_length(s);
-#else
-    return ASN1_STRING_length(s);
-#endif
-}
-}
+#include "libcrypto.h"
 
 #include <algorithm>
 #include <array>
@@ -154,7 +139,7 @@ static_assert(offsetof(CertInfo, publicKey) == 120);
 struct CertContext { uint32_t encoding; unsigned char* encoded; uint32_t size; CertInfo* info; void* store; };
 static_assert(offsetof(CertContext, info) == 24);
 struct SignedFile {
-    std::unique_ptr<PKCS7, decltype(&PKCS7_free)> p7{nullptr, PKCS7_free};
+    std::unique_ptr<PKCS7, void (*)(PKCS7*)> p7{nullptr, nullptr};
     X509* signer = nullptr; // borrowed from p7
     Bytes issuer, serial, publicKey, cert;
     CertInfo info{};
@@ -163,35 +148,35 @@ struct SignedFile {
 std::mutex storeMutex;
 // Construct after OpenSSL registers its cleanup so certificates are freed first.
 std::vector<std::unique_ptr<SignedFile>>& stores() {
-    OPENSSL_init_crypto(0, nullptr);
+    if (const auto* c = crypto()) c->OPENSSL_init_crypto(0, nullptr);
     static std::vector<std::unique_ptr<SignedFile>> objects;
     return objects;
 }
 
-bool verifyPeDigest(const PeFile& pe, PKCS7* p7) {
+bool verifyPeDigest(const Crypto& c, const PeFile& pe, PKCS7* p7) {
     auto* indirect = p7->d.sign->contents;
     if (!indirect || !indirect->d.other || indirect->d.other->type != V_ASN1_SEQUENCE) return false;
     char oid[80]{};
-    OBJ_obj2txt(oid, sizeof oid, indirect->type, 1);
+    c.OBJ_obj2txt(oid, sizeof oid, indirect->type, 1);
     if (std::strcmp(oid, "1.3.6.1.4.1.311.2.1.4") != 0) return false;
     const auto* sequence = indirect->d.other->value.sequence;
     const unsigned char *body = nullptr, *first = nullptr;
     size_t bodySize = 0, firstSize = 0;
-    if (!payload(ASN1_STRING_get0_data(sequence), asn1Length(sequence), body, bodySize) || !payload(body, bodySize, first, firstSize)) return false;
+    if (!payload(c.ASN1_STRING_get0_data(sequence), c.ASN1_STRING_length(sequence), body, bodySize) || !payload(body, bodySize, first, firstSize)) return false;
     const size_t firstTotal = size_t(first - body) + firstSize;
     if (firstTotal >= bodySize) return false;
     const unsigned char* cursor = body + firstTotal;
-    std::unique_ptr<X509_SIG, decltype(&X509_SIG_free)> digestInfo(d2i_X509_SIG(nullptr, &cursor, bodySize - firstTotal), X509_SIG_free);
+    std::unique_ptr<X509_SIG, void (*)(X509_SIG*)> digestInfo(c.d2i_X509_SIG(nullptr, &cursor, bodySize - firstTotal), c.X509_SIG_free);
     if (!digestInfo) return false;
     const X509_ALGOR* algorithm = nullptr;
     const ASN1_OCTET_STRING* expected = nullptr;
-    X509_SIG_get0(digestInfo.get(), &algorithm, &expected);
-    const EVP_MD* md = EVP_get_digestbyobj(algorithm->algorithm);
+    c.X509_SIG_get0(digestInfo.get(), &algorithm, &expected);
+    const EVP_MD* md = c.digestOf(algorithm->algorithm);
     if (!md) return false;
-    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> hash(EVP_MD_CTX_new(), EVP_MD_CTX_free);
-    if (!hash || EVP_DigestInit_ex(hash.get(), md, nullptr) != 1) return false;
+    std::unique_ptr<EVP_MD_CTX, void (*)(EVP_MD_CTX*)> hash(c.EVP_MD_CTX_new(), c.EVP_MD_CTX_free);
+    if (!hash || c.EVP_DigestInit_ex(hash.get(), md, nullptr) != 1) return false;
     auto add = [&](size_t start, size_t end) {
-        return start <= end && end <= pe.bytes.size() && EVP_DigestUpdate(hash.get(), pe.bytes.data() + start, end - start) == 1;
+        return start <= end && end <= pe.bytes.size() && c.EVP_DigestUpdate(hash.get(), pe.bytes.data() + start, end - start) == 1;
     };
     if (!add(0, pe.opt + 64) || !add(pe.opt + 68, pe.opt + 144) || !add(pe.opt + 152, pe.headers)) return false;
     std::vector<std::pair<size_t,size_t>> sections;
@@ -211,54 +196,59 @@ bool verifyPeDigest(const PeFile& pe, PKCS7* p7) {
     if (!add(hashed, pe.certificate) || !add(size_t(pe.certificate) + pe.certificateSize, pe.bytes.size())) return false;
     std::array<unsigned char, EVP_MAX_MD_SIZE> actual{};
     unsigned actualSize = 0;
-    return EVP_DigestFinal_ex(hash.get(), actual.data(), &actualSize) == 1 && actualSize == unsigned(asn1Length(expected)) &&
-           CRYPTO_memcmp(actual.data(), ASN1_STRING_get0_data(expected), actualSize) == 0;
+    return c.EVP_DigestFinal_ex(hash.get(), actual.data(), &actualSize) == 1 && actualSize == unsigned(c.ASN1_STRING_length(expected)) &&
+           c.CRYPTO_memcmp(actual.data(), c.ASN1_STRING_get0_data(expected), actualSize) == 0;
 }
 std::unique_ptr<SignedFile> signedFile(const char16_t* path) {
+    const Crypto* crypto = ffxvk::crypto();
+    if (!crypto) return {};
+    const Crypto& c = *crypto;
     PeFile pe;
     if (!path || !pe.load(path) || pe.certificateSize < 8 || pe.certificate > pe.bytes.size() || pe.certificateSize > pe.bytes.size() - pe.certificate) return {};
     const size_t certLength = read<uint32_t>(pe.bytes, pe.certificate);
     if (certLength < 8 || certLength > pe.certificateSize || read<uint16_t>(pe.bytes, pe.certificate + 6) != 2) return {};
     const unsigned char* cursor = pe.bytes.data() + pe.certificate + 8;
     auto result = std::make_unique<SignedFile>();
-    result->p7.reset(d2i_PKCS7(nullptr, &cursor, certLength - 8));
+    result->p7 = {c.d2i_PKCS7(nullptr, &cursor, certLength - 8), c.PKCS7_free};
     auto* p7 = result->p7.get();
-    if (!p7 || !PKCS7_type_is_signed(p7) || !p7->d.sign || sk_PKCS7_SIGNER_INFO_num(p7->d.sign->signer_info) != 1 || !verifyPeDigest(pe,p7)) return {};
-    auto* si = sk_PKCS7_SIGNER_INFO_value(p7->d.sign->signer_info, 0);
-    result->signer = PKCS7_cert_from_signer_info(p7, si);
+    // (PKCS7_type_is_signed, sk_PKCS7_SIGNER_INFO_num and _value, as OpenSSL's headers define them)
+    auto signers = [&] { return reinterpret_cast<const OPENSSL_STACK*>(p7->d.sign->signer_info); };
+    if (!p7 || c.OBJ_obj2nid(p7->type) != NID_pkcs7_signed || !p7->d.sign || c.OPENSSL_sk_num(signers()) != 1 || !verifyPeDigest(c,pe,p7)) return {};
+    auto* si = static_cast<PKCS7_SIGNER_INFO*>(c.OPENSSL_sk_value(signers(), 0));
+    result->signer = c.PKCS7_cert_from_signer_info(p7, si);
     const auto* sequence = p7->d.sign->contents->d.other->value.sequence;
     const unsigned char* body = nullptr;
     size_t bodySize = 0;
-    if (!result->signer || !payload(ASN1_STRING_get0_data(sequence), asn1Length(sequence), body, bodySize)) return {};
-    const EVP_MD* md = EVP_get_digestbyobj(si->digest_alg->algorithm);
+    if (!result->signer || !payload(c.ASN1_STRING_get0_data(sequence), c.ASN1_STRING_length(sequence), body, bodySize)) return {};
+    const EVP_MD* md = c.digestOf(si->digest_alg->algorithm);
     if (!md) return {};
-    BIO* hash = BIO_new(BIO_f_md());
-    BIO* memory = BIO_new_mem_buf(body, int(bodySize));
-    if (!hash || !memory) { BIO_free(hash); BIO_free(memory); return {}; }
-    BIO_set_md(hash, md);
-    BIO_push(hash, memory);
+    BIO* hash = c.BIO_new(c.BIO_f_md());
+    BIO* memory = c.BIO_new_mem_buf(body, int(bodySize));
+    if (!hash || !memory) { c.BIO_free(hash); c.BIO_free(memory); return {}; }
+    c.BIO_ctrl(hash, BIO_C_SET_MD, 0, const_cast<EVP_MD*>(md));   // (BIO_set_md)
+    c.BIO_push(hash, memory);
     std::array<char,4096> discard;
-    while (BIO_read(hash,discard.data(),discard.size()) > 0) {}
-    const int verified = PKCS7_signatureVerify(hash,p7,si,result->signer);
-    BIO_free_all(hash);
+    while (c.BIO_read(hash,discard.data(),discard.size()) > 0) {}
+    const int verified = c.PKCS7_signatureVerify(hash,p7,si,result->signer);
+    c.BIO_free_all(hash);
     if (verified != 1) return {};
     unsigned char* encoded = nullptr;
-    int n = i2d_X509_NAME(X509_get_issuer_name(result->signer), &encoded);
+    int n = c.i2d_X509_NAME(c.X509_get_issuer_name(result->signer), &encoded);
     if (n <= 0) return {};
-    result->issuer.assign(encoded, encoded + n); OPENSSL_free(encoded);
-    const ASN1_INTEGER* serial = X509_get0_serialNumber(result->signer);
-    result->serial.assign(ASN1_STRING_get0_data(serial), ASN1_STRING_get0_data(serial) + asn1Length(serial));
+    result->issuer.assign(encoded, encoded + n); c.release(encoded);
+    const ASN1_INTEGER* serial = c.X509_get0_serialNumber(result->signer);
+    result->serial.assign(c.ASN1_STRING_get0_data(serial), c.ASN1_STRING_get0_data(serial) + c.ASN1_STRING_length(serial));
     std::reverse(result->serial.begin(),result->serial.end()); // CRYPT_INTEGER_BLOB is little endian.
-    const X509_PUBKEY* spki = X509_get_X509_PUBKEY(result->signer);
+    const X509_PUBKEY* spki = c.X509_get_X509_PUBKEY(result->signer);
     const unsigned char* key = nullptr;
     int keySize = 0;
-    if (!X509_PUBKEY_get0_param(nullptr,&key,&keySize,nullptr,spki) || keySize <= 0) return {};
+    if (!c.X509_PUBKEY_get0_param(nullptr,&key,&keySize,nullptr,const_cast<X509_PUBKEY*>(spki)) || keySize <= 0) return {};
     result->publicKey.assign(key,key + keySize);
     encoded = nullptr;
-    n = i2d_X509(result->signer,&encoded);
+    n = c.i2d_X509(result->signer,&encoded);
     if (n <= 0) return {};
-    result->cert.assign(encoded, encoded + n); OPENSSL_free(encoded);
-    result->info.version = uint32_t(X509_get_version(result->signer));
+    result->cert.assign(encoded, encoded + n); c.release(encoded);
+    result->info.version = uint32_t(c.X509_get_version(result->signer));
     result->info.serial = {uint32_t(result->serial.size()),result->serial.data()};
     result->info.issuer = {uint32_t(result->issuer.size()),result->issuer.data()};
     result->info.publicKey = {uint32_t(result->publicKey.size()),result->publicKey.data(),0};
@@ -334,19 +324,22 @@ MS const CertContext* certFindCertificateInStore(void* store, uint32_t, uint32_t
 MS int cryptDecodeObjectEx(uint32_t, const char* type, const unsigned char* encoded, uint32_t encodedSize,
                           uint32_t flags, const void* allocation, void* out, uint32_t* size) {
     if (uintptr_t(type) != 0x48 || !encoded || !encodedSize || !size || allocation) return 0;
+    const Crypto* crypto = ffxvk::crypto();
+    if (!crypto) return 0;
+    const Crypto& c = *crypto;
     const unsigned char* p = encoded;
     // RSAPublicKey is the DER SEQUENCE inside SubjectPublicKeyInfo's BIT STRING.
     const unsigned char* sequence = nullptr;
     size_t sequenceSize = 0;
     if (encoded[0] != 0x30 || !payload(encoded,encodedSize,sequence,sequenceSize)) return 0;
     p = sequence;
-    std::unique_ptr<ASN1_INTEGER,decltype(&ASN1_INTEGER_free)> modulus(d2i_ASN1_INTEGER(nullptr,&p,sequenceSize),ASN1_INTEGER_free);
+    std::unique_ptr<ASN1_INTEGER,void (*)(ASN1_INTEGER*)> modulus(c.d2i_ASN1_INTEGER(nullptr,&p,sequenceSize),c.ASN1_INTEGER_free);
     if (!modulus || p > sequence + sequenceSize) return 0;
-    std::unique_ptr<ASN1_INTEGER,decltype(&ASN1_INTEGER_free)> exponent(d2i_ASN1_INTEGER(nullptr,&p,sequence + sequenceSize - p),ASN1_INTEGER_free);
+    std::unique_ptr<ASN1_INTEGER,void (*)(ASN1_INTEGER*)> exponent(c.d2i_ASN1_INTEGER(nullptr,&p,sequence + sequenceSize - p),c.ASN1_INTEGER_free);
     if (!exponent || p != sequence + sequenceSize) return 0;
-    std::unique_ptr<BIGNUM,decltype(&BN_free)> n(ASN1_INTEGER_to_BN(modulus.get(),nullptr),BN_free), e(ASN1_INTEGER_to_BN(exponent.get(),nullptr),BN_free);
-    if (!n || !e || BN_is_negative(n.get()) || BN_is_negative(e.get()) || BN_is_zero(n.get()) || BN_is_zero(e.get())) return 0;
-    const uint32_t modulusSize = BN_num_bytes(n.get()), exponentSize = BN_num_bytes(e.get()), need = 24 + modulusSize + exponentSize;
+    std::unique_ptr<BIGNUM,void (*)(BIGNUM*)> n(c.ASN1_INTEGER_to_BN(modulus.get(),nullptr),c.BN_free), e(c.ASN1_INTEGER_to_BN(exponent.get(),nullptr),c.BN_free);
+    if (!n || !e || c.BN_is_negative(n.get()) || c.BN_is_negative(e.get()) || c.BN_is_zero(n.get()) || c.BN_is_zero(e.get())) return 0;
+    const uint32_t modulusSize = c.numBytes(n.get()), exponentSize = c.numBytes(e.get()), need = 24 + modulusSize + exponentSize;
     const uint32_t capacity = *size;
     *size = need;
     if (!out) return 1;
@@ -359,10 +352,10 @@ MS int cryptDecodeObjectEx(uint32_t, const char* type, const unsigned char* enco
         if (capacity < need) { lastError() = 234; return 0; }
         dest = static_cast<unsigned char*>(out);
     }
-    const uint32_t header[] = {0x31415352,uint32_t(BN_num_bits(n.get())),exponentSize,modulusSize,0,0};
+    const uint32_t header[] = {0x31415352,uint32_t(c.BN_num_bits(n.get())),exponentSize,modulusSize,0,0};
     std::memcpy(dest,header,sizeof header);
-    BN_bn2bin(e.get(),dest+24);
-    BN_bn2bin(n.get(),dest+24+exponentSize);
+    c.BN_bn2bin(e.get(),dest+24);
+    c.BN_bn2bin(n.get(),dest+24+exponentSize);
     return 1;
 }
 MS uint32_t versionSize(const char16_t* path, uint32_t* handle) {
