@@ -13,7 +13,7 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_package(OpenSSL REQUIRED)
 get_target_property(OPENSSL_HEADERS OpenSSL::Crypto INTERFACE_INCLUDE_DIRECTORIES)
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(DRM REQUIRED IMPORTED_TARGET libdrm libdrm_amdgpu)
+pkg_check_modules(DRM REQUIRED libdrm libdrm_amdgpu)   # (headers: both are loaded at run time, src/adapter.cpp)
 find_library(SPIRV_TOOLS_LIBRARY NAMES SPIRV-Tools REQUIRED)
 
 # vk.xml: the Vulkan SDK's or the system's registry
@@ -30,8 +30,8 @@ add_library(ffx_vk_linux SHARED
     src/pe.cpp src/teb.cpp src/win32.cpp src/win32_runtime.cpp src/win32_security.cpp src/libcrypto.cpp
     src/adapter.cpp src/spirv_images.cpp src/vk_thunks.cpp src/ffxvk.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/vk_thunks.inc)
-target_include_directories(ffx_vk_linux PUBLIC include third_party/ffx/api/include third_party/ffx/upscalers/include PRIVATE src ${CMAKE_CURRENT_BINARY_DIR} ${OPENSSL_HEADERS})
-target_link_libraries(ffx_vk_linux PUBLIC Vulkan::Headers PRIVATE ${CMAKE_DL_LIBS} pthread ${SPIRV_TOOLS_LIBRARY} PkgConfig::DRM)
+target_include_directories(ffx_vk_linux PUBLIC include third_party/ffx/api/include third_party/ffx/upscalers/include PRIVATE src ${CMAKE_CURRENT_BINARY_DIR} ${OPENSSL_HEADERS} ${DRM_INCLUDE_DIRS})
+target_link_libraries(ffx_vk_linux PUBLIC Vulkan::Headers PRIVATE ${CMAKE_DL_LIBS} pthread ${SPIRV_TOOLS_LIBRARY})
 # every symbol resolved at link time: a call to libcrypto that bypasses src/libcrypto.cpp fails here
 target_link_options(ffx_vk_linux PRIVATE -Wl,--no-undefined)
 set_target_properties(ffx_vk_linux PROPERTIES CXX_VISIBILITY_PRESET hidden)

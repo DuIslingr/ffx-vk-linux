@@ -2,6 +2,7 @@
 #include "vk_thunks.h"
 #include <amdgpu.h>
 #include <xf86drm.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -22,6 +23,34 @@ struct QueryAdapterInfo { uint32_t handle, type; void* data; uint32_t size; };
 static_assert(sizeof(EnumAdapters) == 0x144);
 static_assert(offsetof(QueryAdapterInfo, data) == 8);
 constexpr int32_t invalid = int32_t(0xc000000du);
+// libdrm and libdrm_amdgpu, loaded when an AMD GPU is identified: the library then loads on systems
+// without them (FSR 3 on other GPUs), and only the GPU check goes without
+struct Drm {
+    decltype(&::drmGetDevices2) getDevices = nullptr;
+    decltype(&::drmFreeDevices) freeDevices = nullptr;
+    decltype(&::amdgpu_device_initialize) initialize = nullptr;
+    decltype(&::amdgpu_query_gpu_info) queryGpuInfo = nullptr;
+    decltype(&::amdgpu_device_deinitialize) deinitialize = nullptr;
+};
+const Drm* drm() {
+    static const Drm* loaded = [] () -> const Drm* {
+        static Drm d;
+        void* core = dlopen("libdrm.so.2", RTLD_NOW | RTLD_LOCAL);
+        void* amd = dlopen("libdrm_amdgpu.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (core && amd) {
+            d.getDevices = reinterpret_cast<decltype(d.getDevices)>(dlsym(core, "drmGetDevices2"));
+            d.freeDevices = reinterpret_cast<decltype(d.freeDevices)>(dlsym(core, "drmFreeDevices"));
+            d.initialize = reinterpret_cast<decltype(d.initialize)>(dlsym(amd, "amdgpu_device_initialize"));
+            d.queryGpuInfo = reinterpret_cast<decltype(d.queryGpuInfo)>(dlsym(amd, "amdgpu_query_gpu_info"));
+            d.deinitialize = reinterpret_cast<decltype(d.deinitialize)>(dlsym(amd, "amdgpu_device_deinitialize"));
+            if (d.getDevices && d.freeDevices && d.initialize && d.queryGpuInfo && d.deinitialize) return &d;
+        }
+        std::fprintf(stderr, "ffx-vk-linux: libdrm.so.2 and libdrm_amdgpu.so.1 not found: AMD's DLLs cannot be told the GPU's family, "
+                             "which their FSR 4 needs\n");
+        return nullptr;
+    }();
+    return loaded;
+}
 __attribute__((ms_abi)) int32_t enumerate(EnumAdapters* out) {
     if (!out) return invalid;
     std::memset(out, 0, sizeof(*out));
@@ -64,8 +93,10 @@ void identifyDriverAdapter(VkPhysicalDevice physical, PFN_vkGetPhysicalDevicePro
     VkPhysicalDeviceProperties2 native{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drm};
     query(physical, &native);
     if (!drm.hasRender) return;
+    const Drm* lib = ffxvk::drm();
+    if (!lib) return;
     std::array<drmDevicePtr, 16> devices{};
-    const int count = drmGetDevices2(0, devices.data(), devices.size());
+    const int count = lib->getDevices(0, devices.data(), devices.size());
     for (int i = 0; i < count; ++i) {
         auto* d = devices[i];
         if (!(d->available_nodes & (1 << DRM_NODE_RENDER))) continue;
@@ -76,9 +107,9 @@ void identifyDriverAdapter(VkPhysicalDevice physical, PFN_vkGetPhysicalDevicePro
         if (fd < 0) continue;
         amdgpu_device_handle device = nullptr;
         uint32_t majorVersion = 0, minorVersion = 0;
-        if (amdgpu_device_initialize(fd, &majorVersion, &minorVersion, &device) == 0) {
+        if (lib->initialize(fd, &majorVersion, &minorVersion, &device) == 0) {
             amdgpu_gpu_info info{};
-            if (amdgpu_query_gpu_info(device, &info) == 0) {
+            if (lib->queryGpuInfo(device, &info) == 0) {
                 selected.family = info.family_id;
                 selected.revision = info.chip_external_rev;
                 selected.valid = true;
@@ -96,12 +127,12 @@ void identifyDriverAdapter(VkPhysicalDevice physical, PFN_vkGetPhysicalDevicePro
                 }
                 if (std::getenv("FFXVK_DEBUG")) std::fprintf(stderr, "ffx-vk-linux: DRM adapter %s family %x revision %x\n", path, selected.family, selected.revision);
             }
-            amdgpu_device_deinitialize(device);
+            lib->deinitialize(device);
         }
         close(fd);
         break;
     }
-    if (count > 0) drmFreeDevices(devices.data(), count);
+    if (count > 0) lib->freeDevices(devices.data(), count);
 }
 void* adapterStandIn(const std::string& dll, const std::string& name) {
     if (dll != "gdi32.dll") return nullptr;
