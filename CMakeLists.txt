@@ -14,7 +14,36 @@ find_package(OpenSSL REQUIRED)
 get_target_property(OPENSSL_HEADERS OpenSSL::Crypto INTERFACE_INCLUDE_DIRECTORIES)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(DRM REQUIRED libdrm libdrm_amdgpu)   # (headers: both are loaded at run time, src/adapter.cpp)
-find_library(SPIRV_TOOLS_LIBRARY NAMES SPIRV-Tools REQUIRED)
+
+# SPIRV-Tools (its parser, for the SPIR-V rewrite), linked statically: from the submodules
+# third_party/SPIRV-Tools and SPIRV-Headers, else a system libSPIRV-Tools.a, else (with a warning)
+# the shared library, whose unversioned soname only development packages install.
+set(FFXVK_SPIRV_TOOLS_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/SPIRV-Tools CACHE PATH "SPIRV-Tools source tree")
+set(FFXVK_SPIRV_HEADERS_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/SPIRV-Headers CACHE PATH "SPIRV-Headers source tree")
+if(EXISTS ${FFXVK_SPIRV_TOOLS_SOURCE}/CMakeLists.txt AND EXISTS ${FFXVK_SPIRV_HEADERS_SOURCE}/include/spirv)
+    set(SPIRV-Headers_SOURCE_DIR ${FFXVK_SPIRV_HEADERS_SOURCE})
+    set(SPIRV_SKIP_EXECUTABLES ON)
+    set(SPIRV_SKIP_TESTS ON)
+    set(SPIRV_WERROR OFF)
+    set(SPIRV_TOOLS_BUILD_STATIC ON)
+    set(SKIP_SPIRV_TOOLS_INSTALL ON)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+    set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+    set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+    add_subdirectory(${FFXVK_SPIRV_TOOLS_SOURCE} ${CMAKE_CURRENT_BINARY_DIR}/SPIRV-Tools EXCLUDE_FROM_ALL SYSTEM)
+    unset(CMAKE_CXX_VISIBILITY_PRESET)
+    unset(CMAKE_VISIBILITY_INLINES_HIDDEN)
+    set(SPIRV_TOOLS_LIBRARY SPIRV-Tools-static)
+    set(SPIRV_HEADERS_INCLUDE ${FFXVK_SPIRV_HEADERS_SOURCE}/include)
+    message(STATUS "SPIRV-Tools: static, from ${FFXVK_SPIRV_TOOLS_SOURCE}")
+else()
+    find_library(SPIRV_TOOLS_LIBRARY NAMES libSPIRV-Tools.a SPIRV-Tools REQUIRED)
+    if(NOT SPIRV_TOOLS_LIBRARY MATCHES "\\.a$")
+        message(WARNING "SPIRV-Tools: no source tree (git submodule update --init) and no libSPIRV-Tools.a: the library "
+                        "will need ${SPIRV_TOOLS_LIBRARY} at run time, which most systems do not have")
+    endif()
+    set(SPIRV_HEADERS_INCLUDE "")
+endif()
 
 # vk.xml: the Vulkan SDK's or the system's registry
 find_file(VK_XML vk.xml PATHS ${Vulkan_INCLUDE_DIR}/../share/vulkan/registry /usr/share/vulkan/registry NO_DEFAULT_PATH)
@@ -30,7 +59,7 @@ add_library(ffx_vk_linux SHARED
     src/pe.cpp src/teb.cpp src/win32.cpp src/win32_runtime.cpp src/win32_security.cpp src/libcrypto.cpp
     src/adapter.cpp src/spirv_images.cpp src/vk_thunks.cpp src/ffxvk.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/vk_thunks.inc)
-target_include_directories(ffx_vk_linux PUBLIC include third_party/ffx/api/include third_party/ffx/upscalers/include PRIVATE src ${CMAKE_CURRENT_BINARY_DIR} ${OPENSSL_HEADERS} ${DRM_INCLUDE_DIRS})
+target_include_directories(ffx_vk_linux PUBLIC include third_party/ffx/api/include third_party/ffx/upscalers/include PRIVATE src ${CMAKE_CURRENT_BINARY_DIR} ${SPIRV_HEADERS_INCLUDE} ${OPENSSL_HEADERS} ${DRM_INCLUDE_DIRS})
 target_link_libraries(ffx_vk_linux PUBLIC Vulkan::Headers PRIVATE ${CMAKE_DL_LIBS} pthread ${SPIRV_TOOLS_LIBRARY})
 # every symbol resolved at link time: a call to libcrypto that bypasses src/libcrypto.cpp fails here
 target_link_options(ffx_vk_linux PRIVATE -Wl,--no-undefined)
@@ -71,7 +100,7 @@ if(BUILD_TESTING)
     add_test(NAME windows_security COMMAND security_checks)
 
     add_executable(spirv_rewrite_checks tests/spirv_rewrite.cpp src/spirv_images.cpp)
-    target_include_directories(spirv_rewrite_checks PRIVATE src)
+    target_include_directories(spirv_rewrite_checks PRIVATE src ${SPIRV_HEADERS_INCLUDE})
     target_link_libraries(spirv_rewrite_checks PRIVATE ${SPIRV_TOOLS_LIBRARY})
     find_program(SPIRV_AS spirv-as)
     find_program(SPIRV_VAL spirv-val)
