@@ -63,6 +63,9 @@ target_include_directories(ffx_vk_linux PUBLIC include third_party/ffx/api/inclu
 target_link_libraries(ffx_vk_linux PUBLIC Vulkan::Headers PRIVATE ${CMAKE_DL_LIBS} pthread ${SPIRV_TOOLS_LIBRARY})
 # every symbol resolved at link time: a call to libcrypto that bypasses src/libcrypto.cpp fails here
 target_link_options(ffx_vk_linux PRIVATE -Wl,--no-undefined)
+# only the API exported: nothing of the static libraries inside (SPIRV-Tools, libstdc++) can collide with the host program's
+target_link_options(ffx_vk_linux PRIVATE LINKER:--exclude-libs,ALL LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/exports.map)
+set_target_properties(ffx_vk_linux PROPERTIES LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/exports.map)
 set_target_properties(ffx_vk_linux PROPERTIES CXX_VISIBILITY_PRESET hidden)
 target_compile_options(ffx_vk_linux PRIVATE -Wall -Wno-attributes -Wno-deprecated-declarations)
 

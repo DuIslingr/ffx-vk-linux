@@ -1,0 +1,5 @@
+/* The library's interface: AMD's FSR API and ffxvk*; everything else (the bridge, SPIRV-Tools, libstdc++) stays local */
+{
+    global: ffx*;
+    local: *;
+};
