@@ -8,6 +8,39 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES 
 endif()
 
 find_package(Vulkan REQUIRED)
+
+# FFXVK_PORTABLE: binaries that load on glibc 2.31 and later, whatever glibc and libstdc++ built them
+# (src/glibc_compat.cpp, tools/check_portability.py)
+include(CheckCXXSourceCompiles)
+check_cxx_source_compiles("#include <features.h>\n#ifndef __GLIBC__\n#error\n#endif\nint main() {}" FFXVK_HAVE_GLIBC)
+option(FFXVK_PORTABLE "Link libstdc++ statically and ask only for glibc 2.31's symbol versions" ${FFXVK_HAVE_GLIBC})
+set(FFXVK_GLIBC_WRAPS __isoc23_strtol __isoc23_strtoul sqrtf stat lstat fstat dlopen dlsym dlclose
+    pthread_create pthread_once pthread_key_create pthread_key_delete pthread_getspecific pthread_setspecific
+    pthread_attr_getstack pthread_attr_setstacksize pthread_getattr_np pthread_cond_clockwait
+    arc4random __libc_single_threaded)
+if(FFXVK_PORTABLE)
+    add_library(ffxvk_glibc_compat OBJECT src/glibc_compat.cpp)
+    set_target_properties(ffxvk_glibc_compat PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    add_library(ffxvk_glibc_compat_start OBJECT src/glibc_compat_start.cpp)   # (executables)
+    set_target_properties(ffxvk_glibc_compat_start PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif()
+function(ffxvk_portable target)
+    if(NOT FFXVK_PORTABLE)
+        return()
+    endif()
+    target_sources(${target} PRIVATE $<TARGET_OBJECTS:ffxvk_glibc_compat>)
+    foreach(symbol ${FFXVK_GLIBC_WRAPS})
+        target_link_options(${target} PRIVATE LINKER:--wrap=${symbol})
+    endforeach()
+    # libstdc++ inside (the newest GLIBCXX the compiler's headers ask for is not on older systems);
+    # libdl and libpthread needed, where glibc before 2.34 keeps the dl and pthread functions
+    target_link_options(${target} PRIVATE -static-libstdc++ LINKER:--push-state,--no-as-needed -l:libdl.so.2 -l:libpthread.so.0 LINKER:--pop-state)
+    get_target_property(type ${target} TYPE)
+    if(type STREQUAL "EXECUTABLE")
+        target_sources(${target} PRIVATE $<TARGET_OBJECTS:ffxvk_glibc_compat_start>)
+        target_link_options(${target} PRIVATE LINKER:--wrap=__libc_start_main LINKER:--wrap=__isoc23_sscanf)
+    endif()
+endfunction()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 # OpenSSL: headers only (1.1.1, 3.x or 4.x); libcrypto is loaded at run time by soname (src/libcrypto.cpp)
 find_package(OpenSSL REQUIRED)
@@ -66,12 +99,14 @@ target_link_options(ffx_vk_linux PRIVATE -Wl,--no-undefined)
 # only the API exported: nothing of the static libraries inside (SPIRV-Tools, libstdc++) can collide with the host program's
 target_link_options(ffx_vk_linux PRIVATE LINKER:--exclude-libs,ALL LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/exports.map)
 set_target_properties(ffx_vk_linux PROPERTIES LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/exports.map)
+ffxvk_portable(ffx_vk_linux)
 set_target_properties(ffx_vk_linux PROPERTIES CXX_VISIBILITY_PRESET hidden)
 target_compile_options(ffx_vk_linux PRIVATE -Wall -Wno-attributes -Wno-deprecated-declarations)
 
 add_executable(peinfo tools/peinfo.cpp)
 add_executable(ffxquery tools/ffxquery.cpp tools/upscale_smoke.cpp)
 target_link_libraries(ffxquery PRIVATE ffx_vk_linux Vulkan::Vulkan)
+ffxvk_portable(ffxquery)
 
 # ffxasync: FSR on a compute-only queue against the graphics queue (needs glslc for its load shader)
 find_program(GLSLC glslc)
@@ -87,6 +122,7 @@ if(GLSLC)
     add_executable(ffxasync tools/ffxasync.cpp ${CMAKE_CURRENT_BINARY_DIR}/ffxasync_load.inc ${CMAKE_CURRENT_BINARY_DIR}/ffxasync_raster.inc)
     target_include_directories(ffxasync PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
     target_link_libraries(ffxasync PRIVATE ffx_vk_linux Vulkan::Vulkan)
+    ffxvk_portable(ffxasync)
 endif()
 
 include(CTest)
@@ -96,10 +132,15 @@ if(BUILD_TESTING)
     target_link_libraries(runtime_checks PRIVATE pthread)
     target_compile_options(runtime_checks PRIVATE -UNDEBUG)
     add_test(NAME windows_runtime COMMAND runtime_checks)
+    if(FFXVK_PORTABLE)
+        add_test(NAME portable_binaries COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_portability.py
+            $<TARGET_FILE:ffx_vk_linux> $<TARGET_FILE:ffxquery>)
+    endif()
 
     add_executable(security_checks tests/win32_security.cpp src/win32_security.cpp src/libcrypto.cpp)
     target_include_directories(security_checks PRIVATE src ${OPENSSL_HEADERS})
     target_link_libraries(security_checks PRIVATE ${CMAKE_DL_LIBS})
+    ffxvk_portable(security_checks)
     add_test(NAME windows_security COMMAND security_checks)
 
     add_executable(spirv_rewrite_checks tests/spirv_rewrite.cpp src/spirv_images.cpp)
