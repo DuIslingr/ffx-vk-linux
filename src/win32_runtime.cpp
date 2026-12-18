@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -32,7 +34,7 @@ constexpr uint32_t invalidHandle = 6, invalidParameter = 87, notEnoughMemory = 8
 constexpr uint32_t infinite = 0xffffffffu, waitFailed = 0xffffffffu, waitTimeout = 258;
 
 struct Handle {
-    enum Kind { event, thread } kind;
+    enum Kind { event, thread, file } kind;
     std::mutex mutex;
     std::condition_variable changed;
     bool signaled = false;
@@ -40,6 +42,7 @@ struct Handle {
     bool started = false;
     uint32_t tid = 0;
     uint32_t exitCode = 0;
+    int fd = -1;
     explicit Handle(Kind k) : kind(k) {}
 };
 
@@ -116,9 +119,15 @@ WINAPI uint32_t waitForSingleObject(void* handle, uint32_t timeout) {
     return 0;
 }
 
+WINAPI uint32_t waitForSingleObjectEx(void* handle, uint32_t timeout, int) {
+    return waitForSingleObject(handle, timeout);
+}
 WINAPI int closeHandle(void* handle) {
     std::lock_guard lock(handlesMutex);
-    if (!handles.erase(reinterpret_cast<uintptr_t>(handle))) return lastError() = invalidHandle, 0;
+    const auto found = handles.find(reinterpret_cast<uintptr_t>(handle));
+    if (found == handles.end()) return lastError() = invalidHandle, 0;
+    if (found->second->kind == Handle::file && found->second->fd >= 0) ::close(found->second->fd);
+    handles.erase(found);
     // Running threads and existing waiters retain shared ownership of the state.
     return 1;
 }
@@ -259,6 +268,7 @@ WINAPI void initializeCriticalSection(void* storage) {
     const int32_t unlocked = -1;
     std::memcpy(static_cast<char*>(storage) + 8, &unlocked, sizeof unlocked);
 }
+WINAPI int tryEnterCriticalSection(void* storage) { return criticalSection(storage)->mutex.try_lock() ? 1 : 0; }
 WINAPI void enterCriticalSection(void* storage) { criticalSection(storage)->mutex.lock(); }
 WINAPI void leaveCriticalSection(void* storage) { criticalSection(storage)->mutex.unlock(); }
 WINAPI void deleteCriticalSection(void* storage) {
@@ -266,6 +276,82 @@ WINAPI void deleteCriticalSection(void* storage) {
     std::memset(storage, 0, 40);
 }
 WINAPI void sleep(uint32_t ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
+} // namespace
+
+// ---- file services: the DLLs read resources from their own image file
+namespace {
+
+std::string narrowPath(const char16_t* name) {
+    std::string path;
+    if (!name) return path;
+    for (int i = 0; name[i]; ++i) {
+        const char16_t c = name[i];
+        if (c > 0x7f) return std::string();
+        path += c == '\\' ? '/' : static_cast<char>(c);
+    }
+    return path;
+}
+
+WINAPI void* createFileW(const char16_t* name, uint32_t access, uint32_t, void* security, uint32_t creation,
+                         uint32_t, void*) {
+    if (security) return lastError() = notSupported, nullptr;
+    const std::string path = narrowPath(name);
+    if (path.empty()) return lastError() = invalidParameter, nullptr;
+    int flags = (access & 0x40000000u) ? ((access & 0x80000000u) ? O_RDWR : O_WRONLY) : O_RDONLY;
+    if (creation == 2) flags |= O_CREAT | O_TRUNC; // CREATE_ALWAYS
+    else if (creation == 4) flags |= O_CREAT;      // OPEN_ALWAYS
+    else if (creation == 5) flags |= O_TRUNC;      // TRUNCATE_EXISTING
+    const int fd = ::open(path.c_str(), flags, 0644);
+    if (fd < 0) return lastError() = 2, nullptr; // ERROR_FILE_NOT_FOUND
+    try {
+        auto object = std::make_shared<Handle>(Handle::file);
+        object->fd = fd;
+        void* handle = insert(object);
+        if (!handle) ::close(fd);
+        return handle;
+    } catch (const std::bad_alloc&) {
+        ::close(fd);
+        return lastError() = notEnoughMemory, nullptr;
+    }
+}
+
+WINAPI int readFile(void* handle, void* buffer, uint32_t bytes, uint32_t* read, void*) {
+    const auto object = lookup(handle);
+    if (!object || object->kind != Handle::file || object->fd < 0) return lastError() = invalidHandle, 0;
+    const ssize_t n = ::read(object->fd, buffer, bytes);
+    if (n < 0) return lastError() = 0, 0;
+    if (read) *read = static_cast<uint32_t>(n);
+    return 1;
+}
+
+WINAPI int writeFile(void* handle, const void* buffer, uint32_t bytes, uint32_t* written, void*) {
+    const auto object = lookup(handle);
+    if (!object || object->kind != Handle::file || object->fd < 0) return lastError() = invalidHandle, 0;
+    const ssize_t n = ::write(object->fd, buffer, bytes);
+    if (n < 0) return lastError() = 0, 0;
+    if (written) *written = static_cast<uint32_t>(n);
+    return 1;
+}
+
+WINAPI int getFileSizeEx(void* handle, int64_t* size) {
+    const auto object = lookup(handle);
+    if (!object || object->kind != Handle::file || object->fd < 0) return lastError() = invalidHandle, 0;
+    struct stat st;
+    if (::fstat(object->fd, &st) != 0) return lastError() = 0, 0;
+    if (size) *size = static_cast<int64_t>(st.st_size);
+    return 1;
+}
+
+WINAPI int setFilePointerEx(void* handle, int64_t distance, int64_t* newPosition, uint32_t method) {
+    const auto object = lookup(handle);
+    if (!object || object->kind != Handle::file || object->fd < 0) return lastError() = invalidHandle, 0;
+    const int whence = method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : SEEK_END;
+    const off_t r = ::lseek(object->fd, static_cast<off_t>(distance), whence);
+    if (r < 0) return lastError() = 0, 0;
+    if (newPosition) *newPosition = static_cast<int64_t>(r);
+    return 1;
+}
 
 } // namespace
 
@@ -277,7 +363,14 @@ void* runtimeStandIn(const std::string& dll, const std::string& name) {
     ENTRY("SetEvent", setEvent);
     ENTRY("ResetEvent", resetEvent);
     ENTRY("WaitForSingleObject", waitForSingleObject);
+    ENTRY("WaitForSingleObjectEx", waitForSingleObjectEx);
+    ENTRY("TryEnterCriticalSection", tryEnterCriticalSection);
     ENTRY("CloseHandle", closeHandle);
+    ENTRY("CreateFileW", createFileW);
+    ENTRY("ReadFile", readFile);
+    ENTRY("WriteFile", writeFile);
+    ENTRY("GetFileSizeEx", getFileSizeEx);
+    ENTRY("SetFilePointerEx", setFilePointerEx);
     ENTRY("CreateThread", createThread);
     ENTRY("GetExitCodeThread", getExitCodeThread);
     ENTRY("SetThreadPriority", setThreadPriority);
