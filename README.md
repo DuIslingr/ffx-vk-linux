@@ -293,6 +293,33 @@ application device and one callback set. Concurrent independent devices/contexts
 Vulkan allocation callbacks supplied by the DLL, Windows exception unwinding,
 frame generation and window-system integration are not supported by this work.
 
+## Trust model and limitations
+
+The bridge is not a sandbox. A loaded DLL runs as application code with the host
+process's full permissions: the Win32/UCRT stand-ins it imports include real file,
+environment and synchronization services, because third-party ffx DLLs read their own
+appended kernel blobs and configuration from disk. Load only DLLs you trust exactly as
+you would trust a native plugin.
+
+Known stand-in approximations, deliberately chosen and documented in the source:
+
+- FLS: `FlsFree` runs a slot's destructor callback on the calling thread, but callbacks
+  are not run at thread exit (threads detach without a guest-visible exit hook).
+- `InitOnceExecuteOnce` keeps its state in the guest's INIT_ONCE block, as Windows does:
+  zeroed or reused storage re-initializes.
+- `VirtualProtect` maps PAGE_* to `mprotect` and reports the region's real previous
+  protection from `/proc/self/maps`; PAGE_GUARD is refused, not silently ignored.
+  `VirtualQuery` describes the live Linux mapping; Windows allocation-state details
+  (region splitting, allocation base tracking) are not reconstructed. MEM_FREE regions
+  return failure.
+- File sharing is enforced within the bridge by inode identity (two names for one file
+  are one file), including FILE_SHARE_DELETE on `DeleteFileW`. After a successful delete,
+  handles opened before it keep reading the unlinked inode, POSIX-wise.
+- Create/truncate mutations to the host filesystem are not undone if a later step of the
+  open fails.
+- Windows exception unwinding, frame generation, allocation callbacks and multiple
+  concurrent devices remain unsupported, as noted above.
+
 ## Licence
 
 The compatibility implementation is MIT (`LICENSE`). AMD's vendored API headers

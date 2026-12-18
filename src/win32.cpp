@@ -324,17 +324,21 @@ WINAPI uint32_t k_FlsAlloc(void (WINAPI *callback)(void*)) {
     return index;
 }
 WINAPI int k_FlsFree(uint32_t index) {
+    void (WINAPI *callback)(void*) = nullptr;
+    void* value = nullptr;
     {
         std::lock_guard<std::mutex> lock(flsCallbacksMutex);
         const auto cb = flsCallbacksMap().find(index);
         if (cb != flsCallbacksMap().end()) {
+            callback = cb->second;
             const auto it = flsSlots().find(index);
-            if (it != flsSlots().end() && it->second) cb->second(it->second); // (the destructor runs on the calling thread)
+            if (it != flsSlots().end()) value = it->second;
             flsCallbacksMap().erase(cb);
         }
     }
+    if (callback && value) callback(value); // (the guest destructor runs outside the lock: it may call back in)
     flsSlots().erase(index);
-    return 0;
+    return 1; // (FlsFree returns nonzero on success)
 }
 WINAPI int k_FlsSetValue(uint32_t index, void* value) {
     flsSlots()[index] = value;
@@ -350,7 +354,10 @@ WINAPI int k_DeleteFileW(const char16_t* name) {
     for (char& c : path)
         if (c == '\\') c = '/';
     if (path.size() > 2 && std::isalpha(static_cast<unsigned char>(path[0])) && path[1] == ':') path.erase(0, 2); // ("Z:"/"C:" → root)
+    uint64_t dev = 0, ino = 0;
+    if (shareDeleteBlocks(path, &dev, &ino)) return lastError() = 32, 0; // ERROR_SHARING_VIOLATION (an open lacks FILE_SHARE_DELETE)
     if (::unlink(path.c_str()) != 0) return lastError() = errno == EACCES || errno == EPERM ? 5 : errno == ENOENT ? 2 : 3, 0;
+    fileDeleted(dev, ino); // (existing handles keep reading the unlinked inode, POSIX-wise)
     return 1;
 }
 int protOf(uint32_t protect) { // (a Windows PAGE_* to PROT_*)
@@ -363,18 +370,6 @@ int protOf(uint32_t protect) { // (a Windows PAGE_* to PROT_*)
     case 0x40: case 0x80: return PROT_READ | PROT_WRITE | PROT_EXEC; // PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY
     default: return -1;
     }
-}
-WINAPI int k_VirtualProtect(void* addr, size_t size, uint32_t newProtect, uint32_t* oldProtect) {
-    if (!addr || !size) return lastError() = 87, 0; // ERROR_INVALID_PARAMETER
-    const int prot = protOf(newProtect);
-    if (prot < 0) return lastError() = 87, 0;
-    const long page = sysconf(_SC_PAGESIZE);
-    const uintptr_t start = reinterpret_cast<uintptr_t>(addr) & ~uintptr_t(page - 1);
-    const size_t len = (reinterpret_cast<uintptr_t>(addr) - start + size + page - 1) / page * page;
-    if (mprotect(reinterpret_cast<void*>(start), len, prot) != 0)
-        return lastError() = errno == ENOMEM ? 487 : 87, 0; // ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER
-    if (oldProtect) *oldProtect = newProtect & 0xff; // (the previous protection is not tracked)
-    return 1;
 }
 // the region containing addr from /proc/self/maps (null: unmapped)
 struct MapRegion { uintptr_t start, end; int prot; bool image; };
@@ -401,6 +396,22 @@ int winProtOf(int prot) {
     if (prot & PROT_WRITE) return 0x04; // PAGE_READWRITE
     if (prot & PROT_READ) return 0x02; // PAGE_READONLY
     return 0x01; // PAGE_NOACCESS
+}
+
+WINAPI int k_VirtualProtect(void* addr, size_t size, uint32_t newProtect, uint32_t* oldProtect) {
+    if (!addr || !size) return lastError() = 87, 0; // ERROR_INVALID_PARAMETER
+    if (newProtect & 0x100u) return lastError() = 50, 0; // PAGE_GUARD is not implementable here (refused, not ignored)
+    const int prot = protOf(newProtect);
+    if (prot < 0) return lastError() = 87, 0;
+    MapRegion r;
+    if (!mapAt(reinterpret_cast<uintptr_t>(addr), r)) return lastError() = 487, 0; // ERROR_INVALID_ADDRESS
+    const long page = sysconf(_SC_PAGESIZE);
+    const uintptr_t start = reinterpret_cast<uintptr_t>(addr) & ~uintptr_t(page - 1);
+    const size_t len = (reinterpret_cast<uintptr_t>(addr) - start + size + page - 1) / page * page;
+    if (mprotect(reinterpret_cast<void*>(start), len, prot) != 0)
+        return lastError() = errno == ENOMEM ? 487 : 87, 0;
+    if (oldProtect) *oldProtect = uint32_t(winProtOf(r.prot)); // (the region's real protection before the change)
+    return 1;
 }
 WINAPI size_t k_VirtualQuery(void* addr, void* info, size_t len) {
     if (!info || len < 48) return 0;
@@ -503,9 +514,11 @@ WINAPI void c_unlock_file(void*) {}
 WINAPI int c_switch_to_thread() { return 0; }
 WINAPI unsigned long c_get_thread_id(unsigned long) { return (unsigned long)gettid(); }
 // InitOnceExecuteOnce: the guest's PINIT_ONCE_FN callback is Microsoft x64 ABI, so it is
-// called through an ms_abi pointer; per-once state keeps Win32's semantics (a failed
-// callback may be retried, the context is remembered for later callers, nested
-// initialization of a different once cannot deadlock).
+// called through an ms_abi pointer. Win32 keeps the state in the INIT_ONCE block itself —
+// this does the same, so zeroed or reused storage re-initializes (a fresh object in old
+// storage is a fresh init, exactly as on Windows). Per-once state keeps the rest of the
+// semantics: a failed callback may be retried, the context is remembered for later
+// callers, nested initialization of a different once cannot deadlock.
 using InitOnceFn = int (WINAPI *)(void*, void*, void**);
 struct OnceState {
     std::mutex mutex;
@@ -514,15 +527,17 @@ struct OnceState {
     void* context = nullptr;
 };
 WINAPI int c_init_once(void* once, InitOnceFn fn, void* param, void** context) {
-    static std::mutex mapMutex;
-    static std::map<void*, OnceState*> states;
-    OnceState* state;
-    {
-        std::lock_guard<std::mutex> g(mapMutex);
-        OnceState*& slot = states[once]; // (the once block lives in the guest image; the state outlives it)
-        if (!slot) slot = new OnceState;
-        state = slot;
-    }
+    if (!once) return 0;
+    auto* slot = static_cast<std::atomic<void*>*>(once); // (INIT_ONCE: 8 caller bytes, expected zero)
+    OnceState* state = nullptr;
+    void* cur = slot->load(std::memory_order_acquire);
+    if (!cur) {
+        auto* fresh = new OnceState;
+        void* expected = nullptr;
+        if (slot->compare_exchange_strong(expected, fresh)) state = fresh;
+        else { delete fresh; state = static_cast<OnceState*>(expected); }
+    } else state = static_cast<OnceState*>(cur);
+    if (!state) return lastError() = 87, 0; // (a non-empty block this bridge did not create)
     std::unique_lock<std::mutex> g(state->mutex);
     state->changed.wait(g, [&] { return state->state != 1; });
     if (state->state == 2) {
@@ -766,14 +781,26 @@ int32_t clampStrtol(long v, char** end, char* localEnd) {
     if (v < INT32_MIN) return errno = ERANGE, INT32_MIN;
     return int32_t(v);
 }
-uint32_t clampStrtoul(unsigned long v, char** end, char* localEnd) {
+uint32_t clampStrtoul(unsigned long v, char** end, char* localEnd, bool negated) {
     if (end) *end = localEnd;
+    if (negated) { // (Windows negates in 32 bits: strtoul("-2") is 0xFFFFFFFE, not ERANGE)
+        if (v > UINT32_MAX) return errno = ERANGE, UINT32_MAX;
+        return uint32_t(0u - uint32_t(v));
+    }
     if (v > UINT32_MAX) return errno = ERANGE, UINT32_MAX;
     return uint32_t(v);
 }
+bool negatedNumber(const char* s) { // (a leading '-' before the first digit)
+    while (*s == ' ' || (*s >= '\t' && *s <= '\r')) ++s;
+    return *s == '-';
+}
+bool negatedNumber(const char16_t* s) {
+    while (*s == u' ') ++s;
+    return *s == u'-';
+}
 WINAPI int32_t c_strtol(const char* s, char** end, int base) { char* e; const long v = std::strtol(s, &e, base); return clampStrtol(v, end, e); }
 WINAPI long long c_strtoll(const char* s, char** end, int base) { return std::strtoll(s, end, base); }
-WINAPI uint32_t c_strtoul(const char* s, char** end, int base) { char* e; const unsigned long v = std::strtoul(s, &e, base); return clampStrtoul(v, end, e); }
+WINAPI uint32_t c_strtoul(const char* s, char** end, int base) { char* e; const unsigned long v = std::strtoul(s, &e, base); return clampStrtoul(v, end, e, negatedNumber(s)); }
 WINAPI unsigned long long c_strtoull(const char* s, char** end, int base) { return std::strtoull(s, end, base); }
 WINAPI float c_strtof(const char* s, char** end) { return std::strtof(s, end); }
 
@@ -835,7 +862,7 @@ WINAPI uint32_t c_wcstoul(const char16_t* s, char16_t** end, int base) {
     char* e = nullptr;
     const unsigned long v = std::strtoul(n.c_str(), &e, base);
     if (end) *end = const_cast<char16_t*>(s + (e ? e - n.c_str() : 0));
-    return v > UINT32_MAX ? (errno = ERANGE, UINT32_MAX) : uint32_t(v);
+    return clampStrtoul(v, nullptr, nullptr, negatedNumber(s));
 }
 WINAPI unsigned long long c_wcstoull(const char16_t* s, char16_t** end, int base) {
     const std::string n = utf16ToUtf8(s);

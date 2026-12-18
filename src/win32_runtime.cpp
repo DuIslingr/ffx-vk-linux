@@ -45,6 +45,7 @@ struct Handle {
     uint32_t tid = 0;
     uint32_t exitCode = 0;
     int fd = -1;
+    uint32_t access = 0; // (file handles: the CreateFileW desired access this handle was granted)
     explicit Handle(Kind k) : kind(k) {}
 };
 
@@ -53,11 +54,13 @@ std::unordered_map<uintptr_t, std::shared_ptr<Handle>> handles;
 // Never recycle an ID: a stale caller handle cannot refer to a later object.
 uintptr_t nextHandle = 0x10000;
 
-// open files, for CreateFileW's share-mode contract (guarded by openFilesMutex)
+// open files, for CreateFileW's share-mode contract (guarded by openFilesMutex).
+// Keyed by the host inode identity, not the path: two names for one file are one file.
 struct OpenFileInfo {
     std::string path;
-    uint32_t access;
-    uint32_t share;
+    uint64_t dev = 0, ino = 0;
+    uint32_t access = 0;
+    uint32_t share = 0;
 };
 std::mutex openFilesMutex;
 std::map<uintptr_t, OpenFileInfo> openFiles;
@@ -411,15 +414,13 @@ WINAPI void* createFileW(const char16_t* name, uint32_t access, uint32_t share, 
     const std::string path = narrowPath(name);
     if (path.empty()) return lastError() = invalidParameter, invalidFileHandle();
     if (creation < 1 || creation > 5) return lastError() = invalidParameter, invalidFileHandle();
-    {
-        std::lock_guard lock(openFilesMutex);
-        for (const auto& entry : openFiles)
-            if (entry.second.path == path && shareBlocked(entry.second.access, entry.second.share, access, share))
-                return lastError() = 32, invalidFileHandle(); // ERROR_SHARING_VIOLATION
-    }
     const int base = (access & 0x40000000u) ? ((access & 0x80000000u) ? O_RDWR : O_WRONLY) : O_RDONLY;
     int fd = -1;
     bool existed = false;
+    // (the share check and the registration happen under one lock hold below, so two
+    // racing opens cannot both be admitted; the inode identity comes from fstat, so two
+    // names for one file are treated as one file)
+    std::lock_guard<std::mutex> registryLock(openFilesMutex);
     if (creation == 1) fd = ::open(path.c_str(), base | O_CREAT | O_EXCL, 0644); // CREATE_NEW: exclusive, or the error is ERROR_FILE_EXISTS
     else if (creation == 2 || creation == 4) { // CREATE_ALWAYS / OPEN_ALWAYS: the exclusive try tells created from existing
         fd = ::open(path.c_str(), base | O_CREAT | O_EXCL | (creation == 2 ? O_TRUNC : 0), 0644);
@@ -430,18 +431,28 @@ WINAPI void* createFileW(const char16_t* name, uint32_t access, uint32_t share, 
     } else if (creation == 5) fd = ::open(path.c_str(), base | O_TRUNC, 0644); // TRUNCATE_EXISTING
     else fd = ::open(path.c_str(), base, 0644); // OPEN_EXISTING
     if (fd < 0) return lastError() = errToWin32(), invalidFileHandle();
+    struct stat st;
+    if (::fstat(fd, &st) != 0) {
+        const uint32_t err = errToWin32();
+        ::close(fd);
+        return lastError() = err, invalidFileHandle();
+    }
+    const uint64_t dev = uint64_t(st.st_dev), ino = uint64_t(st.st_ino);
+    for (const auto& entry : openFiles)
+        if (entry.second.dev == dev && entry.second.ino == ino && shareBlocked(entry.second.access, entry.second.share, access, share)) {
+            ::close(fd);
+            return lastError() = 32, invalidFileHandle(); // ERROR_SHARING_VIOLATION
+        }
     try {
         auto object = std::make_shared<Handle>(Handle::file);
         object->fd = fd;
+        object->access = access;
         void* handle = insert(object);
         if (!handle) {
             ::close(fd);
             return lastError() = notEnoughMemory, invalidFileHandle();
         }
-        {
-            std::lock_guard lock(openFilesMutex);
-            openFiles[reinterpret_cast<uintptr_t>(handle)] = OpenFileInfo{path, access, share};
-        }
+        openFiles[reinterpret_cast<uintptr_t>(handle)] = OpenFileInfo{path, dev, ino, access, share};
         // CREATE_ALWAYS / OPEN_ALWAYS report an existing file through the error, not failure
         lastError() = existed ? 183 : 0; // ERROR_ALREADY_EXISTS
         return handle;
@@ -455,6 +466,7 @@ WINAPI int readFile(void* handle, void* buffer, uint32_t bytes, uint32_t* read, 
     if (read) *read = 0; // (the byte count clears before any failure exit)
     const auto object = lookup(handle);
     if (!object || object->kind != Handle::file) return lastError() = invalidHandle, 0;
+    if (!(object->access & 0x80000000u)) return lastError() = 5, 0; // ERROR_ACCESS_DENIED (no GENERIC_READ)
     std::lock_guard fileLock(object->mutex); // the descriptor stays pinned for the whole operation
     if (object->fd < 0) return lastError() = invalidHandle, 0;
     ssize_t n;
@@ -473,6 +485,7 @@ WINAPI int writeFile(void* handle, const void* buffer, uint32_t bytes, uint32_t*
     if (written) *written = 0;
     const auto object = lookup(handle);
     if (!object || object->kind != Handle::file) return lastError() = invalidHandle, 0;
+    if (!(object->access & 0x40000000u)) return lastError() = 5, 0; // ERROR_ACCESS_DENIED (no GENERIC_WRITE)
     std::lock_guard fileLock(object->mutex);
     if (object->fd < 0) return lastError() = invalidHandle, 0;
     ssize_t n;
@@ -488,7 +501,9 @@ WINAPI int writeFile(void* handle, const void* buffer, uint32_t bytes, uint32_t*
 
 WINAPI int getFileSizeEx(void* handle, int64_t* size) {
     const auto object = lookup(handle);
-    if (!object || object->kind != Handle::file || object->fd < 0) return lastError() = invalidHandle, 0;
+    if (!object || object->kind != Handle::file) return lastError() = invalidHandle, 0;
+    std::lock_guard fileLock(object->mutex); // the descriptor stays pinned against a concurrent close
+    if (object->fd < 0) return lastError() = invalidHandle, 0;
     struct stat st;
     if (::fstat(object->fd, &st) != 0) return lastError() = errToWin32(), 0;
     if (size) *size = static_cast<int64_t>(st.st_size);
@@ -497,7 +512,9 @@ WINAPI int getFileSizeEx(void* handle, int64_t* size) {
 
 WINAPI int setFilePointerEx(void* handle, int64_t distance, int64_t* newPosition, uint32_t method) {
     const auto object = lookup(handle);
-    if (!object || object->kind != Handle::file || object->fd < 0) return lastError() = invalidHandle, 0;
+    if (!object || object->kind != Handle::file) return lastError() = invalidHandle, 0;
+    std::lock_guard fileLock(object->mutex);
+    if (object->fd < 0) return lastError() = invalidHandle, 0;
     if (method > 2) return lastError() = invalidParameter, 0;
     const int whence = method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : SEEK_END;
     const off_t r = ::lseek(object->fd, static_cast<off_t>(distance), whence);
@@ -505,6 +522,7 @@ WINAPI int setFilePointerEx(void* handle, int64_t distance, int64_t* newPosition
     if (newPosition) *newPosition = static_cast<int64_t>(r);
     return 1;
 }
+
 
 } // namespace
 
@@ -535,6 +553,26 @@ void* runtimeStandIn(const std::string& dll, const std::string& name) {
     ENTRY("Sleep", sleep);
 #undef ENTRY
     return nullptr;
+}
+
+
+// DeleteFileW's share contract: a delete fails while any open of the same file lacks
+// FILE_SHARE_DELETE (identified by inode, so path aliasing cannot slip past it).
+bool shareDeleteBlocks(const std::string& path, uint64_t* outDev, uint64_t* outIno) {
+    struct stat st;
+    if (::stat(path.c_str(), &st) != 0) return false;
+    const uint64_t dev = uint64_t(st.st_dev), ino = uint64_t(st.st_ino);
+    if (outDev) *outDev = dev;
+    if (outIno) *outIno = ino;
+    std::lock_guard lock(openFilesMutex);
+    for (const auto& entry : openFiles)
+        if (entry.second.dev == dev && entry.second.ino == ino && !(entry.second.share & 4u)) return true;
+    return false;
+}
+void fileDeleted(uint64_t dev, uint64_t ino) { // (the name is gone; existing handles keep the unlinked inode, POSIX-wise)
+    std::lock_guard lock(openFilesMutex);
+    for (auto it = openFiles.begin(); it != openFiles.end();)
+        it = it->second.dev == dev && it->second.ino == ino ? openFiles.erase(it) : std::next(it);
 }
 
 } // namespace ffxvk
