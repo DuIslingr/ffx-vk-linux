@@ -396,8 +396,16 @@ void* vulkanImport(const std::string& name) {
     }
     const VkThunk* t = thunkOf(name.c_str());
     if (!t || !libvulkan()) return nullptr;
-    *t->real = reinterpret_cast<PFN_vkVoidFunction>(dlsym(libvulkan(), name.c_str())); // (the loader's exported entry: any device, any instance)
-    if (!*t->real) return nullptr;
+    // A dynamic GetProcAddress lookup must not revoke or retarget a callable already
+    // handed out: the slot may hold an instance-specific real from msGet*ProcAddr.
+    // Fill an empty slot once (the loader's exported entry: any device, any instance);
+    // a missing export leaves whatever is issued alone.
+    const PFN_vkVoidFunction real = reinterpret_cast<PFN_vkVoidFunction>(dlsym(libvulkan(), name.c_str()));
+    if (!real) return nullptr;
+    {
+        std::lock_guard<std::mutex> lock(fillMutex);
+        if (!*t->real) *t->real = real;
+    }
     if (PFN_vkVoidFunction s = special(name.c_str())) return reinterpret_cast<void*>(s);
     if (verbose() && name == "vkGetPhysicalDeviceProperties2") return reinterpret_cast<void*>(&dbgProperties2);
     if (verbose() && name == "vkGetPhysicalDeviceFeatures2") return reinterpret_cast<void*>(&dbgFeatures2);

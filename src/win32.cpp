@@ -12,6 +12,7 @@
 #include "adapter.h"
 
 #include <linux/futex.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -19,14 +20,17 @@
 #include <atomic>
 #include <cerrno>
 #include <climits>
+#include <cctype>
 #include <cmath>
 #include <cstdarg>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <pthread.h>
 #include <string>
@@ -238,6 +242,7 @@ WINAPI void k_GetSystemTimeAsFileTime(uint64_t* ft) {
     clock_gettime(CLOCK_REALTIME, &t);
     *ft = (uint64_t(t.tv_sec) + 11644473600ull) * 10000000ull + uint64_t(t.tv_nsec) / 100;
 }
+WINAPI void k_GetSystemTimePreciseAsFileTime(uint64_t* ft) { k_GetSystemTimeAsFileTime(ft); }
 WINAPI int k_MultiByteToWideChar(uint32_t, uint32_t, const char* s, int len, char16_t* out, int outLen) {
     std::u16string w = utf8ToUtf16(s, len);
     if (len < 0) w += u'\0';
@@ -278,6 +283,150 @@ WINAPI void k_AcquireSRWLockExclusive(void* lock) {
         futex(lock, FUTEX_WAIT_PRIVATE, 2);
         c = w->exchange(2);
     }
+}
+WINAPI int k_TryAcquireSRWLockExclusive(void* lock) {
+    auto* w = static_cast<std::atomic<uint32_t>*>(lock);
+    uint32_t c = 0;
+    return w->compare_exchange_strong(c, 1) ? 1 : 0;
+}
+WINAPI uint32_t k_GetEnvironmentVariableA(const char* name, char* buf, uint32_t size) {
+    const char* v = name ? std::getenv(name) : nullptr;
+    if (!v) return 0;
+    const uint32_t n = uint32_t(std::strlen(v));
+    if (!buf || size < n + 1) return n + 1;
+    std::memcpy(buf, v, n + 1);
+    return n;
+}
+WINAPI uint32_t k_GetEnvironmentVariableW(const char16_t* name, char16_t* buf, uint32_t size) {
+    const char* v = name ? std::getenv(utf16ToUtf8(name).c_str()) : nullptr;
+    if (!v) return 0;
+    const std::u16string w = utf8ToUtf16(v);
+    const uint32_t n = uint32_t(w.size());
+    if (!buf || size < n + 1) return n + 1;
+    std::memcpy(buf, w.c_str(), (n + 1) * 2);
+    return n;
+}
+// FLS: per-thread value slots; the destructor callback is remembered and run by
+// FlsFree (thread-exit callbacks are not run: threads detach)
+std::map<uint32_t, void*>& flsSlots() { thread_local std::map<uint32_t, void*> slots; return slots; }
+std::mutex flsCallbacksMutex;
+std::map<uint32_t, void (WINAPI *)(void*)>& flsCallbacksMap() {
+    static std::map<uint32_t, void (WINAPI *)(void*)> m;
+    return m;
+}
+WINAPI uint32_t k_FlsAlloc(void (WINAPI *callback)(void*)) {
+    static std::atomic<uint32_t> next{1};
+    const uint32_t index = next.fetch_add(1);
+    if (callback) {
+        std::lock_guard<std::mutex> lock(flsCallbacksMutex);
+        flsCallbacksMap()[index] = callback;
+    }
+    return index;
+}
+WINAPI int k_FlsFree(uint32_t index) {
+    void (WINAPI *callback)(void*) = nullptr;
+    void* value = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(flsCallbacksMutex);
+        const auto cb = flsCallbacksMap().find(index);
+        if (cb != flsCallbacksMap().end()) {
+            callback = cb->second;
+            const auto it = flsSlots().find(index);
+            if (it != flsSlots().end()) value = it->second;
+            flsCallbacksMap().erase(cb);
+        }
+    }
+    if (callback && value) callback(value); // (the guest destructor runs outside the lock: it may call back in)
+    flsSlots().erase(index);
+    return 1; // (FlsFree returns nonzero on success)
+}
+WINAPI int k_FlsSetValue(uint32_t index, void* value) {
+    flsSlots()[index] = value;
+    return 1;
+}
+WINAPI void* k_FlsGetValue(uint32_t index) {
+    const auto it = flsSlots().find(index);
+    return it == flsSlots().end() ? nullptr : it->second;
+}
+WINAPI int k_DeleteFileW(const char16_t* name) {
+    if (!name) return lastError() = 87, 0; // ERROR_INVALID_PARAMETER
+    std::string path = utf16ToUtf8(name);
+    for (char& c : path)
+        if (c == '\\') c = '/';
+    if (path.size() > 2 && std::isalpha(static_cast<unsigned char>(path[0])) && path[1] == ':') path.erase(0, 2); // ("Z:"/"C:" → root)
+    uint64_t dev = 0, ino = 0;
+    if (shareDeleteBlocks(path, &dev, &ino)) return lastError() = 32, 0; // ERROR_SHARING_VIOLATION (an open lacks FILE_SHARE_DELETE)
+    if (::unlink(path.c_str()) != 0) return lastError() = errno == EACCES || errno == EPERM ? 5 : errno == ENOENT ? 2 : 3, 0;
+    fileDeleted(dev, ino); // (existing handles keep reading the unlinked inode, POSIX-wise)
+    return 1;
+}
+int protOf(uint32_t protect) { // (a Windows PAGE_* to PROT_*)
+    switch (protect & 0xff) {
+    case 0x01: return PROT_NONE; // PAGE_NOACCESS
+    case 0x02: return PROT_READ; // PAGE_READONLY
+    case 0x04: case 0x08: return PROT_READ | PROT_WRITE; // PAGE_READWRITE, PAGE_WRITECOPY
+    case 0x10: return PROT_EXEC; // PAGE_EXECUTE
+    case 0x20: return PROT_READ | PROT_EXEC; // PAGE_EXECUTE_READ
+    case 0x40: case 0x80: return PROT_READ | PROT_WRITE | PROT_EXEC; // PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY
+    default: return -1;
+    }
+}
+// the region containing addr from /proc/self/maps (null: unmapped)
+struct MapRegion { uintptr_t start, end; int prot; bool image; };
+bool mapAt(uintptr_t addr, MapRegion& out) {
+    FILE* f = std::fopen("/proc/self/maps", "r");
+    if (!f) return false;
+    char line[512];
+    while (std::fgets(line, sizeof line, f)) {
+        uintptr_t a, b;
+        char perms[8] = {};
+        if (std::sscanf(line, "%lx-%lx %7s", &a, &b, perms) != 3) continue;
+        if (addr < a || addr >= b) continue;
+        out.start = a, out.end = b;
+        out.prot = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) | (perms[2] == 'x' ? PROT_EXEC : 0);
+        out.image = std::strstr(line, ".so") != nullptr || std::strchr(line, '/') != nullptr;
+        std::fclose(f);
+        return true;
+    }
+    std::fclose(f);
+    return false;
+}
+int winProtOf(int prot) {
+    if (prot & PROT_EXEC) return prot & PROT_WRITE ? 0x40 : 0x20; // PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_READ
+    if (prot & PROT_WRITE) return 0x04; // PAGE_READWRITE
+    if (prot & PROT_READ) return 0x02; // PAGE_READONLY
+    return 0x01; // PAGE_NOACCESS
+}
+
+WINAPI int k_VirtualProtect(void* addr, size_t size, uint32_t newProtect, uint32_t* oldProtect) {
+    if (!addr || !size) return lastError() = 87, 0; // ERROR_INVALID_PARAMETER
+    if (newProtect & 0x100u) return lastError() = 50, 0; // PAGE_GUARD is not implementable here (refused, not ignored)
+    const int prot = protOf(newProtect);
+    if (prot < 0) return lastError() = 87, 0;
+    MapRegion r;
+    if (!mapAt(reinterpret_cast<uintptr_t>(addr), r)) return lastError() = 487, 0; // ERROR_INVALID_ADDRESS
+    const long page = sysconf(_SC_PAGESIZE);
+    const uintptr_t start = reinterpret_cast<uintptr_t>(addr) & ~uintptr_t(page - 1);
+    const size_t len = (reinterpret_cast<uintptr_t>(addr) - start + size + page - 1) / page * page;
+    if (mprotect(reinterpret_cast<void*>(start), len, prot) != 0)
+        return lastError() = errno == ENOMEM ? 487 : 87, 0;
+    if (oldProtect) *oldProtect = uint32_t(winProtOf(r.prot)); // (the region's real protection before the change)
+    return 1;
+}
+WINAPI size_t k_VirtualQuery(void* addr, void* info, size_t len) {
+    if (!info || len < 48) return 0;
+    MapRegion r;
+    if (!mapAt(reinterpret_cast<uintptr_t>(addr), r)) return lastError() = 48, 0; // ERROR_NOT_SUPPORTED (MEM_FREE not reported)
+    auto* m = static_cast<uint64_t*>(info);
+    std::memset(info, 0, 48);
+    const int wp = winProtOf(r.prot);
+    m[0] = r.start;                      // BaseAddress
+    m[1] = r.start;                      // AllocationBase (not tracked separately)
+    m[2] = uint64_t(wp);                 // AllocationProtect (+ PartitionId 0)
+    m[3] = r.end - r.start;              // RegionSize
+    m[4] = (uint64_t(wp) << 32) | 0x1000; // Protect | State MEM_COMMIT
+    m[5] = r.image ? 0x1000000 : 0x20000; // Type MEM_IMAGE, MEM_PRIVATE
+    return 48;
 }
 WINAPI void k_ReleaseSRWLockExclusive(void* lock) {
     auto* w = static_cast<std::atomic<uint32_t>*>(lock);
@@ -327,12 +476,100 @@ WINAPI void* c_malloc(size_t n) { return std::malloc(n); }
 WINAPI void* c_calloc(size_t a, size_t b) { return std::calloc(a, b); }
 WINAPI void c_free(void* p) { std::free(p); }
 WINAPI int c_callnewh(size_t) { return 0; }
+WINAPI void* c_realloc(void* p, size_t n) { return std::realloc(p, n); }
+WINAPI void* c_aligned_malloc(size_t n, size_t a) {
+    // (a 0-byte request stays a 0-byte allocation: the guest's behavior depends on it —
+    // sizing it up to the alignment changed its output in the probe bisect)
+    if (a < 8) a = 8;
+    if (a & (a - 1)) return nullptr; // (MSVC requires a power-of-two alignment too)
+    if (n > std::numeric_limits<size_t>::max() - (a - 1)) return nullptr; // rounding would overflow
+    return std::aligned_alloc(a, (n + (a - 1)) / a * a);
+}
+WINAPI void c_aligned_free(void* p) { std::free(p); }
+// UCRT: ___mb_cur_max_func returns the maximum encoded byte count (1 in this C locale).
+WINAPI int c_mb_cur_max() { return 1; }
+// lconv with Microsoft's x64 layout (10 pointers, 8 bytes, 10 wide pointers): valid strings,
+// so a reader of decimal_point or friends never dereferences null.
+struct MsLconv {
+    char* decimal_point; char* thousands_sep; char* grouping; char* int_curr_symbol; char* currency_symbol;
+    char* mon_decimal_point; char* mon_thousands_sep; char* mon_grouping; char* positive_sign; char* negative_sign;
+    char int_frac_digits, frac_digits, p_cs_precedes, p_sep_by_space, n_cs_precedes, n_sep_by_space, p_sign_posn, n_sign_posn;
+    wchar_t* w_decimal_point; wchar_t* w_thousands_sep; wchar_t* w_grouping; wchar_t* w_int_curr_symbol; wchar_t* w_currency_symbol;
+    wchar_t* w_mon_decimal_point; wchar_t* w_mon_thousands_sep; wchar_t* w_mon_grouping; wchar_t* w_positive_sign; wchar_t* w_negative_sign;
+};
+WINAPI void* c_localeconv() {
+    static const char dot[] = ".", empty[] = "";
+    static const wchar_t wempty[] = L"";
+    static MsLconv l = {
+        const_cast<char*>(dot), const_cast<char*>(empty), const_cast<char*>(empty), const_cast<char*>(empty), const_cast<char*>(empty),
+        const_cast<char*>(empty), const_cast<char*>(empty), const_cast<char*>(empty), const_cast<char*>(empty), const_cast<char*>(empty),
+        CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, // (the C locale's CHAR_MAX convention)
+        const_cast<wchar_t*>(wempty), const_cast<wchar_t*>(wempty), const_cast<wchar_t*>(wempty), const_cast<wchar_t*>(wempty), const_cast<wchar_t*>(wempty),
+        const_cast<wchar_t*>(wempty), const_cast<wchar_t*>(wempty), const_cast<wchar_t*>(wempty), const_cast<wchar_t*>(wempty), const_cast<wchar_t*>(wempty),
+    };
+    return &l;
+}
+WINAPI void c_lock_file(void*) {}
+WINAPI void c_unlock_file(void*) {}
+WINAPI int c_switch_to_thread() { return 0; }
+WINAPI unsigned long c_get_thread_id(unsigned long) { return (unsigned long)gettid(); }
+// InitOnceExecuteOnce: the guest's PINIT_ONCE_FN callback is Microsoft x64 ABI, so it is
+// called through an ms_abi pointer. Win32 keeps the state in the INIT_ONCE block itself —
+// this does the same, so zeroed or reused storage re-initializes (a fresh object in old
+// storage is a fresh init, exactly as on Windows). Per-once state keeps the rest of the
+// semantics: a failed callback may be retried, the context is remembered for later
+// callers, nested initialization of a different once cannot deadlock.
+using InitOnceFn = int (WINAPI *)(void*, void*, void**);
+struct OnceState {
+    std::mutex mutex;
+    std::condition_variable changed;
+    int state = 0; // 0 pending, 1 running, 2 done, 3 failed (retryable)
+    void* context = nullptr;
+};
+WINAPI int c_init_once(void* once, InitOnceFn fn, void* param, void** context) {
+    if (!once) return 0;
+    auto* slot = static_cast<std::atomic<void*>*>(once); // (INIT_ONCE: 8 caller bytes, expected zero)
+    OnceState* state = nullptr;
+    void* cur = slot->load(std::memory_order_acquire);
+    if (!cur) {
+        auto* fresh = new OnceState;
+        void* expected = nullptr;
+        if (slot->compare_exchange_strong(expected, fresh)) state = fresh;
+        else { delete fresh; state = static_cast<OnceState*>(expected); }
+    } else state = static_cast<OnceState*>(cur);
+    if (!state) return lastError() = 87, 0; // (a non-empty block this bridge did not create)
+    std::unique_lock<std::mutex> g(state->mutex);
+    state->changed.wait(g, [&] { return state->state != 1; });
+    if (state->state == 2) {
+        if (context) *context = state->context;
+        return 1;
+    }
+    state->state = 1;
+    g.unlock(); // (the callback runs outside the lock: it may init another once)
+    void* result = nullptr;
+    const int ok = fn ? fn(once, param, &result) : 1;
+    g.lock();
+    state->state = ok ? 2 : 3;
+    state->context = result;
+    g.unlock();
+    state->changed.notify_all();
+    if (context) *context = result;
+    return ok ? 1 : 0;
+}
 WINAPI void* c_memcpy(void* d, const void* s, size_t n) { return std::memcpy(d, s, n); }
 WINAPI void* c_memmove(void* d, const void* s, size_t n) { return std::memmove(d, s, n); }
 WINAPI void* c_memset(void* d, int v, size_t n) { return std::memset(d, v, n); }
 WINAPI int c_memcmp(const void* a, const void* b, size_t n) { return std::memcmp(a, b, n); }
 WINAPI size_t c_strlen(const char* s) { return std::strlen(s); }
 WINAPI int c_strcmp(const char* a, const char* b) { return std::strcmp(a, b); }
+WINAPI char* c_strchr(const char* s, int c) { return const_cast<char*>(std::strchr(s, c)); }
+WINAPI char* c_strrchr(const char* s, int c) { return const_cast<char*>(std::strrchr(s, c)); }
+WINAPI char* c_strstr(const char* a, const char* b) { return const_cast<char*>(std::strstr(a, b)); }
+WINAPI int c_strncmp(const char* a, const char* b, size_t n) { return std::strncmp(a, b, n); }
+WINAPI size_t c_wcslen(const char16_t* s) { size_t i = 0; while (s[i]) ++i; return i; }
+WINAPI char16_t* c_wcsrchr(const char16_t* s, int c) { size_t n = 0; while (s[n]) ++n; for (size_t i = n + 1; i-- > 0;) if (s[i] == c) return const_cast<char16_t*>(s + i); return nullptr; }
+WINAPI char16_t* c_wcsstr(const char16_t* a, const char16_t* b) { if (!*b) return const_cast<char16_t*>(a); for (; *a; ++a) { size_t i = 0; while (b[i] && a[i] == b[i]) ++i; if (!b[i]) return const_cast<char16_t*>(a); } return nullptr; }
+WINAPI int c_wcscmp(const char16_t* a, const char16_t* b) { while (*a && *a == *b) { ++a; ++b; } return int(*a) - int(*b); }
 WINAPI size_t c_wcsnlen(const char16_t* s, size_t n) {
     size_t i = 0;
     while (i < n && s[i]) ++i;
@@ -523,6 +760,165 @@ std::string formatMs(const char* fmt, const uint64_t* args, bool wide) {
     }
     return out;
 }
+
+// ---- more UCRT / stdio / convert / runtime stand-ins (HelixSR ffx_vk DLL)
+std::string fromWinPath(const char16_t* path) {
+    if (!path) return {};
+    std::string p = utf16ToUtf8(path); // (UTF-8, not ASCII-only: a DLL may live in a non-ASCII path)
+    for (char& c : p)
+        if (c == '\\') c = '/';
+    if (p.size() > 2 && std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':') p.erase(0, 2); // ("Z:"/"C:" → root)
+    return p;
+}
+std::u16string fromUtf8(const char* s) { return utf8ToUtf16(s ? s : ""); }
+
+WINAPI int c_atoi(const char* s) { return std::atoi(s); }
+// Windows x64 `long` is 32 bits: the callers see a 32-bit saturation with ERANGE, not the
+// host's 64-bit LONG_MAX/LONG_MIN.
+int32_t clampStrtol(long v, char** end, char* localEnd) {
+    if (end) *end = localEnd;
+    if (v > INT32_MAX) return errno = ERANGE, INT32_MAX;
+    if (v < INT32_MIN) return errno = ERANGE, INT32_MIN;
+    return int32_t(v);
+}
+uint32_t clampStrtoul(unsigned long v, char** end, char* localEnd, bool negated) {
+    if (end) *end = localEnd;
+    if (negated) { // (Windows negates in 32 bits: strtoul("-2") is 0xFFFFFFFE, not ERANGE)
+        if (v > UINT32_MAX) return errno = ERANGE, UINT32_MAX;
+        return uint32_t(0u - uint32_t(v));
+    }
+    if (v > UINT32_MAX) return errno = ERANGE, UINT32_MAX;
+    return uint32_t(v);
+}
+bool negatedNumber(const char* s) { // (a leading '-' before the first digit)
+    while (*s == ' ' || (*s >= '\t' && *s <= '\r')) ++s;
+    return *s == '-';
+}
+bool negatedNumber(const char16_t* s) {
+    while (*s == u' ') ++s;
+    return *s == u'-';
+}
+WINAPI int32_t c_strtol(const char* s, char** end, int base) { char* e; const long v = std::strtol(s, &e, base); return clampStrtol(v, end, e); }
+WINAPI long long c_strtoll(const char* s, char** end, int base) { return std::strtoll(s, end, base); }
+WINAPI uint32_t c_strtoul(const char* s, char** end, int base) { char* e; const unsigned long v = std::strtoul(s, &e, base); return clampStrtoul(v, end, e, negatedNumber(s)); }
+WINAPI unsigned long long c_strtoull(const char* s, char** end, int base) { return std::strtoull(s, end, base); }
+WINAPI float c_strtof(const char* s, char** end) { return std::strtof(s, end); }
+
+WINAPI size_t c_mbrtowc(char16_t* pwc, const char* s, size_t n, void*) {
+    if (!s || n == 0) return 0;
+    const unsigned char c = static_cast<unsigned char>(s[0]);
+    if (c < 0x80) {
+        if (pwc) *pwc = c;
+        return c ? 1 : 0;
+    }
+    int len = 0;
+    unsigned cp = 0;
+    if ((c & 0xe0) == 0xc0) { len = 2; cp = c & 0x1f; }
+    else if ((c & 0xf0) == 0xe0) { len = 3; cp = c & 0x0f; }
+    else if ((c & 0xf8) == 0xf0) { len = 4; cp = c & 0x07; }
+    else return static_cast<size_t>(-1);
+    if (static_cast<size_t>(len) > n) return static_cast<size_t>(-2);
+    for (int i = 1; i < len; ++i) {
+        unsigned char cc = static_cast<unsigned char>(s[i]);
+        if ((cc & 0xc0) != 0x80) return static_cast<size_t>(-1);
+        cp = (cp << 6) | (cc & 0x3f);
+    }
+    if (pwc) *pwc = cp <= 0xffff ? char16_t(cp) : char16_t(0xfffd);
+    return len;
+}
+WINAPI size_t c_wcrtomb(char* s, char16_t wc, void*) {
+    if (!s) return 0;
+    if (wc < 0x80) { s[0] = char(wc); return 1; }
+    if (wc < 0x800) { s[0] = char(0xc0 | (wc >> 6)); s[1] = char(0x80 | (wc & 0x3f)); return 2; }
+    s[0] = char(0xe0 | (wc >> 12)); s[1] = char(0x80 | ((wc >> 6) & 0x3f)); s[2] = char(0x80 | (wc & 0x3f)); return 3;
+}
+// The wide parsers: convert once, parse with a local end pointer, and map the byte offset
+// back to UTF-16 units (a numeric prefix is ASCII, so the offsets are equal).
+WINAPI double c_wcstod(const char16_t* s, char16_t** end) {
+    const std::string n = utf16ToUtf8(s);
+    char* e = nullptr;
+    const double v = std::strtod(n.c_str(), &e);
+    if (end) *end = const_cast<char16_t*>(s + (e ? e - n.c_str() : 0));
+    return v;
+}
+WINAPI int32_t c_wcstol(const char16_t* s, char16_t** end, int base) {
+    const std::string n = utf16ToUtf8(s);
+    char* e = nullptr;
+    const long v = std::strtol(n.c_str(), &e, base);
+    if (end) *end = const_cast<char16_t*>(s + (e ? e - n.c_str() : 0));
+    if (v > INT32_MAX) return errno = ERANGE, INT32_MAX;
+    if (v < INT32_MIN) return errno = ERANGE, INT32_MIN;
+    return int32_t(v);
+}
+WINAPI long long c_wcstoll(const char16_t* s, char16_t** end, int base) {
+    const std::string n = utf16ToUtf8(s);
+    char* e = nullptr;
+    const long long v = std::strtoll(n.c_str(), &e, base);
+    if (end) *end = const_cast<char16_t*>(s + (e ? e - n.c_str() : 0));
+    return v;
+}
+WINAPI uint32_t c_wcstoul(const char16_t* s, char16_t** end, int base) {
+    const std::string n = utf16ToUtf8(s);
+    char* e = nullptr;
+    const unsigned long v = std::strtoul(n.c_str(), &e, base);
+    if (end) *end = const_cast<char16_t*>(s + (e ? e - n.c_str() : 0));
+    return clampStrtoul(v, nullptr, nullptr, negatedNumber(s));
+}
+WINAPI unsigned long long c_wcstoull(const char16_t* s, char16_t** end, int base) {
+    const std::string n = utf16ToUtf8(s);
+    char* e = nullptr;
+    const unsigned long long v = std::strtoull(n.c_str(), &e, base);
+    if (end) *end = const_cast<char16_t*>(s + (e ? e - n.c_str() : 0));
+    return v;
+}
+
+WINAPI size_t c_strnlen(const char* s, size_t n) { size_t i = 0; while (i < n && s[i]) ++i; return i; }
+WINAPI void* c_memchr(const void* s, int c, size_t n) { return const_cast<void*>(std::memchr(s, c, n)); }
+
+WINAPI void c_abort() { std::abort(); }
+WINAPI void c_assert(const char* msg, const char* file, unsigned line) {
+    std::fprintf(stderr, "ffx: Windows assert failed: %s (%s:%u)\n", msg ? msg : "?", file ? file : "?", line);
+    std::abort();
+}
+WINAPI int* c_errno() { return &errno; }
+WINAPI char* c_strerror(int e) { return const_cast<char*>(std::strerror(e)); }
+
+// _beginthreadex: the runtime's registered handle (waitable, closeable, exit-code
+// readable) as an integer handle, per the CRT contract (0 on failure).
+WINAPI uintptr_t c_beginthreadex(void* security, unsigned stack, uint32_t (WINAPI *entry)(void*), void* arg,
+                                 unsigned flags, unsigned* tid) {
+    const void* handle = beginThreadHandle(security, stack, entry, arg, flags, tid);
+    return reinterpret_cast<uintptr_t>(handle);
+}
+
+WINAPI FILE* c_wfopen(const char16_t* path, const char16_t* mode) {
+    const std::string p = fromWinPath(path);
+    const std::string m = utf16ToUtf8(mode);
+    return std::fopen(p.c_str(), m.c_str());
+}
+WINAPI int c_fclose(FILE* f) { return std::fclose(f); }
+WINAPI int c_fflush(FILE* f) { return std::fflush(f); }
+WINAPI int c_fputc(int c, FILE* f) { return std::fputc(c, f); }
+WINAPI int c_fputs(const char* s, FILE* f) { return std::fputs(s ? s : "", f); }
+WINAPI uint16_t c_fputwc(char16_t c, FILE* f) { const std::string s = utf16ToUtf8(std::u16string(1, c).c_str()); return std::fwrite(s.data(), 1, s.size(), f) == s.size() ? c : 0xffff; }
+WINAPI size_t c_fread(void* buf, size_t size, size_t count, FILE* f) { return std::fread(buf, size, count, f); }
+WINAPI size_t c_fwrite(const void* buf, size_t size, size_t count, FILE* f) { return std::fwrite(buf, size, count, f); }
+WINAPI FILE* c_acrt_iob_func(unsigned index) { return index == 0 ? stdin : index == 1 ? stdout : stderr; }
+WINAPI int c_stdio_common_vfprintf(uint64_t, FILE* stream, const char* fmt, void*, const void* args) {
+    if (!stream) return -1;
+    const std::string s = formatMs(fmt, static_cast<const uint64_t*>(args), false);
+    return std::fwrite(s.data(), 1, s.size(), stream) == s.size() ? int(s.size()) : -1;
+}
+WINAPI int c_stdio_common_vfwprintf(uint64_t, FILE* stream, const char16_t* fmt, void*, const void* args) {
+    if (!stream) return -1;
+    const std::string s = formatMs(utf16ToUtf8(fmt).c_str(), static_cast<const uint64_t*>(args), true);
+    if (std::fwrite(s.data(), 1, s.size(), stream) != s.size()) return -1;
+    return int(utf8ToUtf16(s.c_str()).size()); // (the wide wrapper counts UTF-16 units, not bytes)
+}
+WINAPI void k_RaiseException(uint32_t, uint32_t, uint32_t, const void*) { die("RaiseException"); }
+WINAPI void k_RtlRestoreContext(void*, void*) { die("RtlRestoreContext"); }
+WINAPI void k_RtlUnwindEx(void*, void*, void*, void*, void*) { die("RtlUnwindEx"); }
+
 WINAPI int c_stdio_common_vsprintf(uint64_t, char* buf, size_t count, const char* fmt, void*, const uint64_t* args) {
     const std::string s = formatMs(fmt, args, false);
     if (buf && count) {
@@ -591,12 +987,41 @@ const std::map<std::string, void*>& table() {
         F("kernel32.dll", "GetLocaleInfoEx", k_GetLocaleInfoEx), F("kernel32.dll", "FormatMessageA", k_FormatMessageA),
         F("kernel32.dll", "LocalFree", k_LocalFree), F("kernel32.dll", "AcquireSRWLockExclusive", k_AcquireSRWLockExclusive),
         F("kernel32.dll", "ReleaseSRWLockExclusive", k_ReleaseSRWLockExclusive),
+        F("kernel32.dll", "TryAcquireSRWLockExclusive", k_TryAcquireSRWLockExclusive),
+        F("kernel32.dll", "GetEnvironmentVariableA", k_GetEnvironmentVariableA),
+        F("kernel32.dll", "GetEnvironmentVariableW", k_GetEnvironmentVariableW),
+        F("kernel32.dll", "FlsAlloc", k_FlsAlloc),
+        F("kernel32.dll", "FlsFree", k_FlsFree),
+        F("kernel32.dll", "FlsSetValue", k_FlsSetValue),
+        F("kernel32.dll", "FlsGetValue", k_FlsGetValue),
+        F("kernel32.dll", "DeleteFileW", k_DeleteFileW),
+        F("kernel32.dll", "VirtualProtect", k_VirtualProtect),
+        F("kernel32.dll", "VirtualQuery", k_VirtualQuery),
+        F("kernel32.dll", "GetSystemTimePreciseAsFileTime", k_GetSystemTimePreciseAsFileTime),
         F("kernel32.dll", "SleepConditionVariableSRW", k_SleepConditionVariableSRW),
         F("kernel32.dll", "WakeAllConditionVariable", k_WakeAllConditionVariable), F("kernel32.dll", "WakeConditionVariable", k_WakeConditionVariable),
         F("version.dll", "GetFileVersionInfoSizeA", v_GetFileVersionInfoSizeA), F("version.dll", "GetFileVersionInfoA", v_GetFileVersionInfoA),
         F("version.dll", "VerQueryValueA", v_VerQueryValueA),
         F("api-ms-win-crt-heap-l1-1-0.dll", "malloc", c_malloc), F("api-ms-win-crt-heap-l1-1-0.dll", "calloc", c_calloc),
         F("api-ms-win-crt-heap-l1-1-0.dll", "free", c_free), F("api-ms-win-crt-heap-l1-1-0.dll", "_callnewh", c_callnewh),
+        F("api-ms-win-crt-heap-l1-1-0.dll", "realloc", c_realloc),
+        F("api-ms-win-crt-heap-l1-1-0.dll", "_aligned_malloc", c_aligned_malloc),
+        F("api-ms-win-crt-heap-l1-1-0.dll", "_aligned_free", c_aligned_free),
+        F("api-ms-win-crt-private-l1-1-0.dll", "memcpy", c_memcpy),
+        F("api-ms-win-crt-private-l1-1-0.dll", "memmove", c_memmove),
+        F("api-ms-win-crt-private-l1-1-0.dll", "memset", c_memset),
+        F("api-ms-win-crt-string-l1-1-0.dll", "memset", c_memset),
+        F("api-ms-win-crt-string-l1-1-0.dll", "memcpy", c_memcpy),
+        F("api-ms-win-crt-string-l1-1-0.dll", "memmove", c_memmove),
+        F("api-ms-win-crt-string-l1-1-0.dll", "memcmp", c_memcmp),
+        F("api-ms-win-crt-string-l1-1-0.dll", "strchr", c_strchr),
+        F("api-ms-win-crt-string-l1-1-0.dll", "strrchr", c_strrchr),
+        F("api-ms-win-crt-string-l1-1-0.dll", "strstr", c_strstr),
+        F("api-ms-win-crt-string-l1-1-0.dll", "strncmp", c_strncmp),
+        F("api-ms-win-crt-string-l1-1-0.dll", "wcslen", c_wcslen),
+        F("api-ms-win-crt-string-l1-1-0.dll", "wcsrchr", c_wcsrchr),
+        F("api-ms-win-crt-string-l1-1-0.dll", "wcsstr", c_wcsstr),
+        F("api-ms-win-crt-string-l1-1-0.dll", "wcscmp", c_wcscmp),
         F("vcruntime140.dll", "memcpy", c_memcpy), F("vcruntime140.dll", "memmove", c_memmove), F("vcruntime140.dll", "memset", c_memset),
         F("vcruntime140.dll", "memcmp", c_memcmp), F("api-ms-win-crt-string-l1-1-0.dll", "strlen", c_strlen),
         F("api-ms-win-crt-string-l1-1-0.dll", "strcmp", c_strcmp), F("api-ms-win-crt-string-l1-1-0.dll", "strncpy_s", c_strncpy_s),
@@ -604,6 +1029,13 @@ const std::map<std::string, void*>& table() {
         F("api-ms-win-crt-environment-l1-1-0.dll", "getenv", c_getenv), F("api-ms-win-crt-environment-l1-1-0.dll", "_wgetenv_s", c_wgetenv_s),
         F("api-ms-win-crt-string-l1-1-0.dll", "wcscpy_s", c_wcscpy_s), F("api-ms-win-crt-environment-l1-1-0.dll", "getenv_s", c_getenv_s),
         F("api-ms-win-crt-locale-l1-1-0.dll", "___lc_codepage_func", c_lc_codepage),
+        F("api-ms-win-crt-locale-l1-1-0.dll", "___mb_cur_max_func", c_mb_cur_max),
+        F("api-ms-win-crt-locale-l1-1-0.dll", "localeconv", c_localeconv),
+        F("api-ms-win-crt-filesystem-l1-1-0.dll", "_lock_file", c_lock_file),
+        F("api-ms-win-crt-filesystem-l1-1-0.dll", "_unlock_file", c_unlock_file),
+        F("kernel32.dll", "SwitchToThread", c_switch_to_thread),
+        F("kernel32.dll", "GetThreadId", c_get_thread_id),
+        F("kernel32.dll", "InitOnceExecuteOnce", c_init_once),
         F("api-ms-win-crt-runtime-l1-1-0.dll", "_initterm", c_initterm), F("api-ms-win-crt-runtime-l1-1-0.dll", "_initterm_e", c_initterm_e),
         F("api-ms-win-crt-runtime-l1-1-0.dll", "_configure_narrow_argv", c_zero),
         F("api-ms-win-crt-runtime-l1-1-0.dll", "_initialize_narrow_environment", c_zero),
@@ -612,11 +1044,47 @@ const std::map<std::string, void*>& table() {
         F("api-ms-win-crt-runtime-l1-1-0.dll", "_execute_onexit_table", c_execute_onexit_table),
         F("api-ms-win-crt-runtime-l1-1-0.dll", "_crt_atexit", c_crt_atexit), F("api-ms-win-crt-runtime-l1-1-0.dll", "_cexit", c_cexit),
         F("api-ms-win-crt-runtime-l1-1-0.dll", "_seh_filter_dll", c_seh_filter_dll),
+        F("api-ms-win-crt-runtime-l1-1-0.dll", "abort", c_abort),
+        F("api-ms-win-crt-runtime-l1-1-0.dll", "_assert", c_assert),
+        F("api-ms-win-crt-runtime-l1-1-0.dll", "_beginthreadex", c_beginthreadex),
+        F("api-ms-win-crt-runtime-l1-1-0.dll", "_errno", c_errno),
+        F("api-ms-win-crt-runtime-l1-1-0.dll", "strerror", c_strerror),
         F("api-ms-win-crt-runtime-l1-1-0.dll", "_invoke_watson", c_invoke_watson),
         F("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vsprintf", c_stdio_common_vsprintf),
         F("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vsprintf_s", c_stdio_common_vsprintf),
         F("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vswprintf", c_stdio_common_vswprintf_s),
         F("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vswprintf_s", c_stdio_common_vswprintf_s),
+        F("api-ms-win-crt-stdio-l1-1-0.dll", "_wfopen", c_wfopen),
+        F("api-ms-win-crt-stdio-l1-1-0.dll", "fclose", c_fclose),
+        F("api-ms-win-crt-stdio-l1-1-0.dll", "fflush", c_fflush),
+        F("api-ms-win-crt-stdio-l1-1-0.dll", "fputc", c_fputc),
+        F("api-ms-win-crt-stdio-l1-1-0.dll", "fputs", c_fputs),
+        F("api-ms-win-crt-stdio-l1-1-0.dll", "fputwc", c_fputwc),
+        F("api-ms-win-crt-stdio-l1-1-0.dll", "fread", c_fread),
+        F("api-ms-win-crt-stdio-l1-1-0.dll", "fwrite", c_fwrite),
+        F("api-ms-win-crt-stdio-l1-1-0.dll", "__acrt_iob_func", c_acrt_iob_func),
+        F("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vfprintf", c_stdio_common_vfprintf),
+        F("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vfwprintf", c_stdio_common_vfwprintf),
+        F("api-ms-win-crt-string-l1-1-0.dll", "strnlen", c_strnlen),
+        F("api-ms-win-crt-private-l1-1-0.dll", "memchr", c_memchr),
+        F("api-ms-win-crt-private-l1-1-0.dll", "memcmp", c_memcmp),
+        F("api-ms-win-crt-private-l1-1-0.dll", "strstr", c_strstr),
+        F("api-ms-win-crt-convert-l1-1-0.dll", "atoi", c_atoi),
+        F("api-ms-win-crt-convert-l1-1-0.dll", "strtol", c_strtol),
+        F("api-ms-win-crt-convert-l1-1-0.dll", "strtoll", c_strtoll),
+        F("api-ms-win-crt-convert-l1-1-0.dll", "strtoul", c_strtoul),
+        F("api-ms-win-crt-convert-l1-1-0.dll", "strtoull", c_strtoull),
+        F("api-ms-win-crt-convert-l1-1-0.dll", "strtof", c_strtof),
+        F("api-ms-win-crt-convert-l1-1-0.dll", "mbrtowc", c_mbrtowc),
+        F("api-ms-win-crt-convert-l1-1-0.dll", "wcrtomb", c_wcrtomb),
+        F("api-ms-win-crt-convert-l1-1-0.dll", "wcstod", c_wcstod),
+        F("api-ms-win-crt-convert-l1-1-0.dll", "wcstol", c_wcstol),
+        F("api-ms-win-crt-convert-l1-1-0.dll", "wcstoll", c_wcstoll),
+        F("api-ms-win-crt-convert-l1-1-0.dll", "wcstoul", c_wcstoul),
+        F("api-ms-win-crt-convert-l1-1-0.dll", "wcstoull", c_wcstoull),
+        F("kernel32.dll", "RaiseException", k_RaiseException),
+        F("kernel32.dll", "RtlRestoreContext", k_RtlRestoreContext),
+        F("kernel32.dll", "RtlUnwindEx", k_RtlUnwindEx),
         F("vcruntime140.dll", "_CxxThrowException", c_CxxThrowException), F("vcruntime140.dll", "__C_specific_handler", c_frame_handler),
         F("vcruntime140_1.dll", "__CxxFrameHandler4", c_frame_handler), F("vcruntime140.dll", "__std_terminate", c_std_terminate),
         F("vcruntime140.dll", "_purecall", c_purecall), F("vcruntime140.dll", "__std_type_info_destroy_list", c_type_info_destroy_list),
@@ -648,6 +1116,9 @@ const std::map<std::string, void*>& table() {
 } // namespace
 
 void* standIn(const std::string& dll, const std::string& name) {
+    if (dll == "vulkan-1.dll") {
+        if (void* p = vulkanImport(name)) return p;
+    }
     if (void* p = adapterStandIn(dll, name)) return p;
     if (void* p = runtimeStandIn(dll, name)) return p;
     if (void* p = securityStandIn(dll, name)) return p;
