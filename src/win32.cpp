@@ -467,11 +467,12 @@ WINAPI void c_free(void* p) { std::free(p); }
 WINAPI int c_callnewh(size_t) { return 0; }
 WINAPI void* c_realloc(void* p, size_t n) { return std::realloc(p, n); }
 WINAPI void* c_aligned_malloc(size_t n, size_t a) {
+    // (a 0-byte request stays a 0-byte allocation: the guest's behavior depends on it —
+    // sizing it up to the alignment changed its output in the probe bisect)
     if (a < 8) a = 8;
     if (a & (a - 1)) return nullptr; // (MSVC requires a power-of-two alignment too)
     if (n > std::numeric_limits<size_t>::max() - (a - 1)) return nullptr; // rounding would overflow
-    const size_t rounded = (n + a - 1) / a * a;
-    return std::aligned_alloc(a, rounded ? rounded : a);
+    return std::aligned_alloc(a, (n + (a - 1)) / a * a);
 }
 WINAPI void c_aligned_free(void* p) { std::free(p); }
 // UCRT: ___mb_cur_max_func returns the maximum encoded byte count (1 in this C locale).
