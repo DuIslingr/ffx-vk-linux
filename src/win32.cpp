@@ -306,8 +306,36 @@ WINAPI uint32_t k_GetEnvironmentVariableW(const char16_t* name, char16_t* buf, u
     std::memcpy(buf, w.c_str(), (n + 1) * 2);
     return n;
 }
+// FLS: per-thread value slots; the destructor callback is remembered and run by
+// FlsFree (thread-exit callbacks are not run: threads detach)
 std::map<uint32_t, void*>& flsSlots() { thread_local std::map<uint32_t, void*> slots; return slots; }
-WINAPI uint32_t k_FlsAlloc(void*) { static std::atomic<uint32_t> next{1}; return next.fetch_add(1); } // (callbacks on thread exit not run: threads detach)
+std::mutex flsCallbacksMutex;
+std::map<uint32_t, void (WINAPI *)(void*)>& flsCallbacksMap() {
+    static std::map<uint32_t, void (WINAPI *)(void*)> m;
+    return m;
+}
+WINAPI uint32_t k_FlsAlloc(void (WINAPI *callback)(void*)) {
+    static std::atomic<uint32_t> next{1};
+    const uint32_t index = next.fetch_add(1);
+    if (callback) {
+        std::lock_guard<std::mutex> lock(flsCallbacksMutex);
+        flsCallbacksMap()[index] = callback;
+    }
+    return index;
+}
+WINAPI int k_FlsFree(uint32_t index) {
+    {
+        std::lock_guard<std::mutex> lock(flsCallbacksMutex);
+        const auto cb = flsCallbacksMap().find(index);
+        if (cb != flsCallbacksMap().end()) {
+            const auto it = flsSlots().find(index);
+            if (it != flsSlots().end() && it->second) cb->second(it->second); // (the destructor runs on the calling thread)
+            flsCallbacksMap().erase(cb);
+        }
+    }
+    flsSlots().erase(index);
+    return 0;
+}
 WINAPI int k_FlsSetValue(uint32_t index, void* value) {
     flsSlots()[index] = value;
     return 1;
@@ -438,7 +466,13 @@ WINAPI void* c_calloc(size_t a, size_t b) { return std::calloc(a, b); }
 WINAPI void c_free(void* p) { std::free(p); }
 WINAPI int c_callnewh(size_t) { return 0; }
 WINAPI void* c_realloc(void* p, size_t n) { return std::realloc(p, n); }
-WINAPI void* c_aligned_malloc(size_t n, size_t a) { return std::aligned_alloc(a < 8 ? 8 : a, ((n + (a - 1)) / a) * a); }
+WINAPI void* c_aligned_malloc(size_t n, size_t a) {
+    if (a < 8) a = 8;
+    if (a & (a - 1)) return nullptr; // (MSVC requires a power-of-two alignment too)
+    if (n > std::numeric_limits<size_t>::max() - (a - 1)) return nullptr; // rounding would overflow
+    const size_t rounded = (n + a - 1) / a * a;
+    return std::aligned_alloc(a, rounded ? rounded : a);
+}
 WINAPI void c_aligned_free(void* p) { std::free(p); }
 // UCRT: ___mb_cur_max_func returns the maximum encoded byte count (1 in this C locale).
 WINAPI int c_mb_cur_max() { return 1; }
@@ -843,14 +877,15 @@ WINAPI size_t c_fread(void* buf, size_t size, size_t count, FILE* f) { return st
 WINAPI size_t c_fwrite(const void* buf, size_t size, size_t count, FILE* f) { return std::fwrite(buf, size, count, f); }
 WINAPI FILE* c_acrt_iob_func(unsigned index) { return index == 0 ? stdin : index == 1 ? stdout : stderr; }
 WINAPI int c_stdio_common_vfprintf(uint64_t, FILE* stream, const char* fmt, void*, const void* args) {
+    if (!stream) return -1;
     const std::string s = formatMs(fmt, static_cast<const uint64_t*>(args), false);
-    if (stream) std::fwrite(s.data(), 1, s.size(), stream);
-    return int(s.size());
+    return std::fwrite(s.data(), 1, s.size(), stream) == s.size() ? int(s.size()) : -1;
 }
 WINAPI int c_stdio_common_vfwprintf(uint64_t, FILE* stream, const char16_t* fmt, void*, const void* args) {
+    if (!stream) return -1;
     const std::string s = formatMs(utf16ToUtf8(fmt).c_str(), static_cast<const uint64_t*>(args), true);
-    if (stream) std::fwrite(s.data(), 1, s.size(), stream);
-    return int(s.size());
+    if (std::fwrite(s.data(), 1, s.size(), stream) != s.size()) return -1;
+    return int(utf8ToUtf16(s.c_str()).size()); // (the wide wrapper counts UTF-16 units, not bytes)
 }
 WINAPI void k_RaiseException(uint32_t, uint32_t, uint32_t, const void*) { die("RaiseException"); }
 WINAPI void k_RtlRestoreContext(void*, void*) { die("RtlRestoreContext"); }
@@ -928,6 +963,7 @@ const std::map<std::string, void*>& table() {
         F("kernel32.dll", "GetEnvironmentVariableA", k_GetEnvironmentVariableA),
         F("kernel32.dll", "GetEnvironmentVariableW", k_GetEnvironmentVariableW),
         F("kernel32.dll", "FlsAlloc", k_FlsAlloc),
+        F("kernel32.dll", "FlsFree", k_FlsFree),
         F("kernel32.dll", "FlsSetValue", k_FlsSetValue),
         F("kernel32.dll", "FlsGetValue", k_FlsGetValue),
         F("kernel32.dll", "DeleteFileW", k_DeleteFileW),
