@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <pthread.h>
 #include <cerrno>
+#include <cstdarg>
 #include <cstddef>
 #include <cstdlib>
 #include <cstdint>
@@ -24,6 +25,9 @@
 extern "C" {
 long old_strtol(const char*, char**, int);
 unsigned long old_strtoul(const char*, char**, int);
+long long old_strtoll(const char*, char**, int);
+unsigned long long old_strtoull(const char*, char**, int);
+int old_vsscanf(const char*, const char*, va_list);
 float old_sqrtf(float);
 int old_xstat(int, const char*, struct stat*);
 int old_lxstat(int, const char*, struct stat*);
@@ -41,9 +45,13 @@ int old_pthread_attr_getstack(const pthread_attr_t*, void**, size_t*);
 int old_pthread_attr_setstacksize(pthread_attr_t*, size_t);
 int old_pthread_getattr_np(pthread_t, pthread_attr_t*);
 int old_pthread_cond_clockwait(pthread_cond_t*, pthread_mutex_t*, clockid_t, const struct timespec*);
+int old_pthread_mutex_trylock(pthread_mutex_t*);
 }
 FFXVK_OLD(old_strtol, strtol@GLIBC_2.2.5);
 FFXVK_OLD(old_strtoul, strtoul@GLIBC_2.2.5);
+FFXVK_OLD(old_strtoll, strtoll@GLIBC_2.2.5);
+FFXVK_OLD(old_strtoull, strtoull@GLIBC_2.2.5);
+FFXVK_OLD(old_vsscanf, __isoc99_vsscanf@GLIBC_2.7);
 FFXVK_OLD(old_sqrtf, sqrtf@GLIBC_2.2.5);
 FFXVK_OLD(old_xstat, __xstat@GLIBC_2.2.5);
 FFXVK_OLD(old_lxstat, __lxstat@GLIBC_2.2.5);
@@ -61,11 +69,22 @@ FFXVK_OLD(old_pthread_attr_getstack, pthread_attr_getstack@GLIBC_2.2.5);
 FFXVK_OLD(old_pthread_attr_setstacksize, pthread_attr_setstacksize@GLIBC_2.2.5);
 FFXVK_OLD(old_pthread_getattr_np, pthread_getattr_np@GLIBC_2.2.5);
 FFXVK_OLD(old_pthread_cond_clockwait, pthread_cond_clockwait@GLIBC_2.30);
+FFXVK_OLD(old_pthread_mutex_trylock, pthread_mutex_trylock@GLIBC_2.2.5);
 
-// C23's strtol only adds "0b" prefixes for bases 0 and 2; every caller here (atoi, std::stoul and
-// libstdc++'s GLIBCXX_TUNABLES parser) reads plain decimal numbers.
+// C23's strtol only adds "0b" prefixes for bases 0 and 2; the callers here (atoi, std::stoul,
+// libstdc++'s GLIBCXX_TUNABLES parser) read plain decimal numbers, or are Windows' own strtol family, which has none.
 FFXVK_WRAP long __wrap___isoc23_strtol(const char* s, char** end, int base) { return old_strtol(s, end, base); }
 FFXVK_WRAP unsigned long __wrap___isoc23_strtoul(const char* s, char** end, int base) { return old_strtoul(s, end, base); }
+FFXVK_WRAP long long __wrap___isoc23_strtoll(const char* s, char** end, int base) { return old_strtoll(s, end, base); }
+FFXVK_WRAP unsigned long long __wrap___isoc23_strtoull(const char* s, char** end, int base) { return old_strtoull(s, end, base); }
+// (C23's sscanf only adds %b and "0b" for %i, which nothing here reads)
+FFXVK_WRAP int __wrap___isoc23_sscanf(const char* s, const char* format, ...) {
+    va_list arguments;
+    va_start(arguments, format);
+    const int n = old_vsscanf(s, format, arguments);
+    va_end(arguments);
+    return n;
+}
 FFXVK_WRAP float __wrap_sqrtf(float x) { return old_sqrtf(x); }
 // (_STAT_VER on x86-64: the kernel's struct stat, which is glibc's)
 FFXVK_WRAP int __wrap_stat(const char* path, struct stat* st) { return old_xstat(1, path, st); }
@@ -86,6 +105,7 @@ FFXVK_WRAP int __wrap_pthread_getattr_np(pthread_t t, pthread_attr_t* a) { retur
 FFXVK_WRAP int __wrap_pthread_cond_clockwait(pthread_cond_t* c, pthread_mutex_t* m, clockid_t clock, const struct timespec* t) {
     return old_pthread_cond_clockwait(c, m, clock, t);
 }
+FFXVK_WRAP int __wrap_pthread_mutex_trylock(pthread_mutex_t* m) { return old_pthread_mutex_trylock(m); }
 // glibc 2.36's arc4random, for libstdc++'s std::random_device: the kernel's random bytes (getrandom, 2.25)
 FFXVK_WRAP uint32_t __wrap_arc4random() {
     uint32_t value = 0;

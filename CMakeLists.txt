@@ -14,9 +14,9 @@ find_package(Vulkan REQUIRED)
 include(CheckCXXSourceCompiles)
 check_cxx_source_compiles("#include <features.h>\n#ifndef __GLIBC__\n#error\n#endif\nint main() {}" FFXVK_HAVE_GLIBC)
 option(FFXVK_PORTABLE "Link libstdc++ statically and ask only for glibc 2.31's symbol versions" ${FFXVK_HAVE_GLIBC})
-set(FFXVK_GLIBC_WRAPS __isoc23_strtol __isoc23_strtoul sqrtf stat lstat fstat dlopen dlsym dlclose
+set(FFXVK_GLIBC_WRAPS __isoc23_strtol __isoc23_strtoul __isoc23_strtoll __isoc23_strtoull __isoc23_sscanf sqrtf stat lstat fstat dlopen dlsym dlclose
     pthread_create pthread_once pthread_key_create pthread_key_delete pthread_getspecific pthread_setspecific
-    pthread_attr_getstack pthread_attr_setstacksize pthread_getattr_np pthread_cond_clockwait
+    pthread_attr_getstack pthread_attr_setstacksize pthread_getattr_np pthread_cond_clockwait pthread_mutex_trylock
     arc4random __libc_single_threaded)
 if(FFXVK_PORTABLE)
     add_library(ffxvk_glibc_compat OBJECT src/glibc_compat.cpp)
@@ -38,7 +38,7 @@ function(ffxvk_portable target)
     get_target_property(type ${target} TYPE)
     if(type STREQUAL "EXECUTABLE")
         target_sources(${target} PRIVATE $<TARGET_OBJECTS:ffxvk_glibc_compat_start>)
-        target_link_options(${target} PRIVATE LINKER:--wrap=__libc_start_main LINKER:--wrap=__isoc23_sscanf)
+        target_link_options(${target} PRIVATE LINKER:--wrap=__libc_start_main)
     endif()
 endfunction()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -136,6 +136,13 @@ if(BUILD_TESTING)
         add_test(NAME portable_binaries COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_portability.py
             $<TARGET_FILE:ffx_vk_linux> $<TARGET_FILE:ffxquery>)
     endif()
+
+    # the stand-ins as a DLL finds them, all of the library's code linked in (its own symbols are hidden)
+    add_executable(stand_in_checks tests/win32_stand_ins.cpp $<TARGET_OBJECTS:ffx_vk_linux>)
+    target_include_directories(stand_in_checks PRIVATE src)
+    target_link_libraries(stand_in_checks PRIVATE $<TARGET_PROPERTY:ffx_vk_linux,LINK_LIBRARIES>)
+    target_compile_options(stand_in_checks PRIVATE -UNDEBUG)
+    add_test(NAME windows_stand_ins COMMAND stand_in_checks)
 
     add_executable(security_checks tests/win32_security.cpp src/win32_security.cpp src/libcrypto.cpp)
     target_include_directories(security_checks PRIVATE src ${OPENSSL_HEADERS})
