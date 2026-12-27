@@ -67,6 +67,13 @@ if(BUILD_TESTING)
     target_compile_options(runtime_checks PRIVATE -UNDEBUG)
     add_test(NAME windows_runtime COMMAND runtime_checks)
 
+    # the stand-ins as a DLL finds them, all of the library's code linked in (its own symbols are hidden)
+    add_executable(stand_in_checks tests/win32_stand_ins.cpp $<TARGET_OBJECTS:ffx_vk_linux>)
+    target_include_directories(stand_in_checks PRIVATE src)
+    target_link_libraries(stand_in_checks PRIVATE $<TARGET_PROPERTY:ffx_vk_linux,LINK_LIBRARIES>)
+    target_compile_options(stand_in_checks PRIVATE -UNDEBUG)
+    add_test(NAME windows_stand_ins COMMAND stand_in_checks)
+
     add_executable(security_checks tests/win32_security.cpp src/win32_security.cpp)
     target_include_directories(security_checks PRIVATE src)
     target_link_libraries(security_checks PRIVATE OpenSSL::Crypto)

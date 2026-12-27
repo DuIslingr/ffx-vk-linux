@@ -45,7 +45,7 @@ struct Handle {
     uint32_t tid = 0;
     uint32_t exitCode = 0;
     int fd = -1;
-    uint32_t access = 0; // (file handles: the CreateFileW desired access this handle was granted)
+    uint32_t access = 0; // (file handles: fileAccess of the access CreateFileW was asked for)
     explicit Handle(Kind k) : kind(k) {}
 };
 
@@ -65,10 +65,20 @@ struct OpenFileInfo {
 std::mutex openFilesMutex;
 std::map<uintptr_t, OpenFileInfo> openFiles;
 
+constexpr uint32_t genericRead = 0x80000000u, genericWrite = 0x40000000u, genericAll = 0x10000000u;
+constexpr uint32_t readData = 1, writeData = 2, appendData = 4; // FILE_READ_DATA, FILE_WRITE_DATA, FILE_APPEND_DATA
+
+// What an access mask lets its handle do, as genericRead and genericWrite: the mask can also say it with GENERIC_ALL
+// or the file-specific rights (FILE_GENERIC_READ and FILE_GENERIC_WRITE are made of those).
+uint32_t fileAccess(uint32_t mask) {
+    return (mask & (genericRead | genericAll | readData) ? genericRead : 0) |
+           (mask & (genericWrite | genericAll | writeData | appendData) ? genericWrite : 0);
+}
+
 // Windows sharing rules: a new open must be allowed by every existing handle's share
 // mode, and the new share mode must allow every existing handle's access.
 bool shareBlocked(uint32_t existingAccess, uint32_t existingShare, uint32_t newAccess, uint32_t newShare) {
-    constexpr uint32_t read = 0x80000000u, write = 0x40000000u;
+    constexpr uint32_t read = genericRead, write = genericWrite;
     if ((newAccess & read) && !(existingShare & 1u)) return true;    // FILE_SHARE_READ
     if ((newAccess & write) && !(existingShare & 2u)) return true;   // FILE_SHARE_WRITE
     if ((existingAccess & read) && !(newShare & 1u)) return true;
@@ -320,6 +330,15 @@ uint32_t currentOrHandleTid(void* handle) {
     return object->signaled ? 0 : object->tid;
 }
 
+// (a finished thread keeps its id for as long as a handle to it is open)
+WINAPI uint32_t getThreadId(void* handle) {
+    if (handle == reinterpret_cast<void*>(intptr_t(-2))) return uint32_t(syscall(SYS_gettid)); // GetCurrentThread()
+    const auto object = lookup(handle);
+    if (!object || object->kind != Handle::thread) return lastError() = invalidHandle, 0;
+    std::lock_guard lock(object->mutex);
+    return object->tid;
+}
+
 WINAPI int setThreadPriority(void* handle, int priority) {
     const uint32_t tid = currentOrHandleTid(handle);
     if (!tid) return lastError() = invalidHandle, 0;
@@ -408,28 +427,32 @@ std::string narrowPath(const char16_t* name) {
     return path;
 }
 
-WINAPI void* createFileW(const char16_t* name, uint32_t access, uint32_t share, void* security, uint32_t creation,
+WINAPI void* createFileW(const char16_t* name, uint32_t desired, uint32_t share, void* security, uint32_t creation,
                          uint32_t, void*) {
     if (security) return lastError() = notSupported, invalidFileHandle();
     const std::string path = narrowPath(name);
     if (path.empty()) return lastError() = invalidParameter, invalidFileHandle();
     if (creation < 1 || creation > 5) return lastError() = invalidParameter, invalidFileHandle();
-    const int base = (access & 0x40000000u) ? ((access & 0x80000000u) ? O_RDWR : O_WRONLY) : O_RDONLY;
+    const uint32_t access = fileAccess(desired);
+    // TRUNCATE_EXISTING needs write access, as on Windows
+    if (creation == 5 && !(access & genericWrite)) return lastError() = invalidParameter, invalidFileHandle();
+    int base = O_CLOEXEC | ((access & genericWrite) ? ((access & genericRead) ? O_RDWR : O_WRONLY) : O_RDONLY);
+    if ((desired & appendData) && !(desired & (genericWrite | genericAll | writeData))) base |= O_APPEND; // (append-only access)
     int fd = -1;
     bool existed = false;
     // (the share check and the registration happen under one lock hold below, so two
     // racing opens cannot both be admitted; the inode identity comes from fstat, so two
-    // names for one file are treated as one file)
+    // names for one file are treated as one file. Nothing is emptied until the open is
+    // allowed: a refused one must leave the file as it was)
     std::lock_guard<std::mutex> registryLock(openFilesMutex);
     if (creation == 1) fd = ::open(path.c_str(), base | O_CREAT | O_EXCL, 0644); // CREATE_NEW: exclusive, or the error is ERROR_FILE_EXISTS
     else if (creation == 2 || creation == 4) { // CREATE_ALWAYS / OPEN_ALWAYS: the exclusive try tells created from existing
-        fd = ::open(path.c_str(), base | O_CREAT | O_EXCL | (creation == 2 ? O_TRUNC : 0), 0644);
+        fd = ::open(path.c_str(), base | O_CREAT | O_EXCL, 0644);
         if (fd < 0 && errno == EEXIST) {
             existed = true;
-            fd = ::open(path.c_str(), base | (creation == 2 ? O_TRUNC : 0), 0644);
+            fd = ::open(path.c_str(), base);
         }
-    } else if (creation == 5) fd = ::open(path.c_str(), base | O_TRUNC, 0644); // TRUNCATE_EXISTING
-    else fd = ::open(path.c_str(), base, 0644); // OPEN_EXISTING
+    } else fd = ::open(path.c_str(), base); // OPEN_EXISTING, TRUNCATE_EXISTING
     if (fd < 0) return lastError() = errToWin32(), invalidFileHandle();
     struct stat st;
     if (::fstat(fd, &st) != 0) {
@@ -447,6 +470,13 @@ WINAPI void* createFileW(const char16_t* name, uint32_t access, uint32_t share, 
         auto object = std::make_shared<Handle>(Handle::file);
         object->fd = fd;
         object->access = access;
+        const bool empties = creation == 5 || (creation == 2 && existed);
+        // (CREATE_ALWAYS empties the file for a read-only handle too, which ftruncate refuses)
+        if (empties && S_ISREG(st.st_mode) && ((access & genericWrite) ? ::ftruncate(fd, 0) : ::truncate(path.c_str(), 0)) != 0) {
+            const uint32_t err = errToWin32();
+            ::close(fd);
+            return lastError() = err, invalidFileHandle();
+        }
         void* handle = insert(object);
         if (!handle) {
             ::close(fd);
@@ -466,7 +496,7 @@ WINAPI int readFile(void* handle, void* buffer, uint32_t bytes, uint32_t* read, 
     if (read) *read = 0; // (the byte count clears before any failure exit)
     const auto object = lookup(handle);
     if (!object || object->kind != Handle::file) return lastError() = invalidHandle, 0;
-    if (!(object->access & 0x80000000u)) return lastError() = 5, 0; // ERROR_ACCESS_DENIED (no GENERIC_READ)
+    if (!(object->access & genericRead)) return lastError() = 5, 0; // ERROR_ACCESS_DENIED
     std::lock_guard fileLock(object->mutex); // the descriptor stays pinned for the whole operation
     if (object->fd < 0) return lastError() = invalidHandle, 0;
     ssize_t n;
@@ -485,7 +515,7 @@ WINAPI int writeFile(void* handle, const void* buffer, uint32_t bytes, uint32_t*
     if (written) *written = 0;
     const auto object = lookup(handle);
     if (!object || object->kind != Handle::file) return lastError() = invalidHandle, 0;
-    if (!(object->access & 0x40000000u)) return lastError() = 5, 0; // ERROR_ACCESS_DENIED (no GENERIC_WRITE)
+    if (!(object->access & genericWrite)) return lastError() = 5, 0; // ERROR_ACCESS_DENIED
     std::lock_guard fileLock(object->mutex);
     if (object->fd < 0) return lastError() = invalidHandle, 0;
     ssize_t n;
@@ -544,6 +574,7 @@ void* runtimeStandIn(const std::string& dll, const std::string& name) {
     ENTRY("SetFilePointerEx", setFilePointerEx);
     ENTRY("CreateThread", createThread);
     ENTRY("GetExitCodeThread", getExitCodeThread);
+    ENTRY("GetThreadId", getThreadId);
     ENTRY("SetThreadPriority", setThreadPriority);
     ENTRY("SetThreadDescription", setThreadDescription);
     ENTRY("InitializeCriticalSection", initializeCriticalSection);

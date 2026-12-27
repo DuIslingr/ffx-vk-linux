@@ -333,8 +333,8 @@ Known stand-in approximations, deliberately chosen and documented in the source:
 - File sharing is enforced within the bridge by inode identity (two names for one file
   are one file), including FILE_SHARE_DELETE on `DeleteFileW`. After a successful delete,
   handles opened before it keep reading the unlinked inode, POSIX-wise.
-- Create/truncate mutations to the host filesystem are not undone if a later step of the
-  open fails.
+- An open that sharing refuses leaves the file as it was. `CREATE_NEW` and the like do not
+  remove a file they created if the open then fails for lack of memory.
 - Windows exception unwinding, frame generation, allocation callbacks and multiple
   concurrent devices remain unsupported, as noted above.
 

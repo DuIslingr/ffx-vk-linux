@@ -291,7 +291,7 @@ WINAPI int k_TryAcquireSRWLockExclusive(void* lock) {
 }
 WINAPI uint32_t k_GetEnvironmentVariableA(const char* name, char* buf, uint32_t size) {
     const char* v = name ? std::getenv(name) : nullptr;
-    if (!v) return 0;
+    if (!v) return lastError() = 203, 0; // ERROR_ENVVAR_NOT_FOUND
     const uint32_t n = uint32_t(std::strlen(v));
     if (!buf || size < n + 1) return n + 1;
     std::memcpy(buf, v, n + 1);
@@ -299,7 +299,7 @@ WINAPI uint32_t k_GetEnvironmentVariableA(const char* name, char* buf, uint32_t 
 }
 WINAPI uint32_t k_GetEnvironmentVariableW(const char16_t* name, char16_t* buf, uint32_t size) {
     const char* v = name ? std::getenv(utf16ToUtf8(name).c_str()) : nullptr;
-    if (!v) return 0;
+    if (!v) return lastError() = 203, 0; // ERROR_ENVVAR_NOT_FOUND
     const std::u16string w = utf8ToUtf16(v);
     const uint32_t n = uint32_t(w.size());
     if (!buf || size < n + 1) return n + 1;
@@ -512,7 +512,6 @@ WINAPI void* c_localeconv() {
 WINAPI void c_lock_file(void*) {}
 WINAPI void c_unlock_file(void*) {}
 WINAPI int c_switch_to_thread() { return 0; }
-WINAPI unsigned long c_get_thread_id(unsigned long) { return (unsigned long)gettid(); }
 // InitOnceExecuteOnce: the guest's PINIT_ONCE_FN callback is Microsoft x64 ABI, so it is
 // called through an ms_abi pointer. Win32 keeps the state in the INIT_ONCE block itself —
 // this does the same, so zeroed or reused storage re-initializes (a fresh object in old
@@ -770,7 +769,6 @@ std::string fromWinPath(const char16_t* path) {
     if (p.size() > 2 && std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':') p.erase(0, 2); // ("Z:"/"C:" → root)
     return p;
 }
-std::u16string fromUtf8(const char* s) { return utf8ToUtf16(s ? s : ""); }
 
 WINAPI int c_atoi(const char* s) { return std::atoi(s); }
 // Windows x64 `long` is 32 bits: the callers see a 32-bit saturation with ERANGE, not the
@@ -781,26 +779,22 @@ int32_t clampStrtol(long v, char** end, char* localEnd) {
     if (v < INT32_MIN) return errno = ERANGE, INT32_MIN;
     return int32_t(v);
 }
-uint32_t clampStrtoul(unsigned long v, char** end, char* localEnd, bool negated) {
-    if (end) *end = localEnd;
-    if (negated) { // (Windows negates in 32 bits: strtoul("-2") is 0xFFFFFFFE, not ERANGE)
-        if (v > UINT32_MAX) return errno = ERANGE, UINT32_MAX;
-        return uint32_t(0u - uint32_t(v));
-    }
-    if (v > UINT32_MAX) return errno = ERANGE, UINT32_MAX;
-    return uint32_t(v);
-}
-bool negatedNumber(const char* s) { // (a leading '-' before the first digit)
+// A minus sign negates in those 32 bits: "-2" is 0xFFFFFFFE without an error; only digits past 32 bits are one.
+uint32_t parseUlong(const char* s, char** end, int base) {
+    const int before = errno;
+    errno = 0;
+    const unsigned long v = std::strtoul(s, end, base);
+    if (errno == ERANGE) return UINT32_MAX;
+    if (!errno) errno = before;
     while (*s == ' ' || (*s >= '\t' && *s <= '\r')) ++s;
-    return *s == '-';
-}
-bool negatedNumber(const char16_t* s) {
-    while (*s == u' ') ++s;
-    return *s == u'-';
+    const bool negative = *s == '-';
+    const unsigned long digits = negative ? 0ul - v : v; // (the host has negated in 64)
+    if (digits > UINT32_MAX) return errno = ERANGE, UINT32_MAX;
+    return negative ? 0u - uint32_t(digits) : uint32_t(digits);
 }
 WINAPI int32_t c_strtol(const char* s, char** end, int base) { char* e; const long v = std::strtol(s, &e, base); return clampStrtol(v, end, e); }
 WINAPI long long c_strtoll(const char* s, char** end, int base) { return std::strtoll(s, end, base); }
-WINAPI uint32_t c_strtoul(const char* s, char** end, int base) { char* e; const unsigned long v = std::strtoul(s, &e, base); return clampStrtoul(v, end, e, negatedNumber(s)); }
+WINAPI uint32_t c_strtoul(const char* s, char** end, int base) { return parseUlong(s, end, base); }
 WINAPI unsigned long long c_strtoull(const char* s, char** end, int base) { return std::strtoull(s, end, base); }
 WINAPI float c_strtof(const char* s, char** end) { return std::strtof(s, end); }
 
@@ -860,9 +854,9 @@ WINAPI long long c_wcstoll(const char16_t* s, char16_t** end, int base) {
 WINAPI uint32_t c_wcstoul(const char16_t* s, char16_t** end, int base) {
     const std::string n = utf16ToUtf8(s);
     char* e = nullptr;
-    const unsigned long v = std::strtoul(n.c_str(), &e, base);
+    const uint32_t v = parseUlong(n.c_str(), &e, base);
     if (end) *end = const_cast<char16_t*>(s + (e ? e - n.c_str() : 0));
-    return clampStrtoul(v, nullptr, nullptr, negatedNumber(s));
+    return v;
 }
 WINAPI unsigned long long c_wcstoull(const char16_t* s, char16_t** end, int base) {
     const std::string n = utf16ToUtf8(s);
@@ -894,7 +888,7 @@ WINAPI uintptr_t c_beginthreadex(void* security, unsigned stack, uint32_t (WINAP
 WINAPI FILE* c_wfopen(const char16_t* path, const char16_t* mode) {
     const std::string p = fromWinPath(path);
     const std::string m = utf16ToUtf8(mode);
-    return std::fopen(p.c_str(), m.c_str());
+    return m.empty() ? nullptr : std::fopen(p.c_str(), (m.substr(0, 1) + "e" + m.substr(1)).c_str()); // (e: not for child processes)
 }
 WINAPI int c_fclose(FILE* f) { return std::fclose(f); }
 WINAPI int c_fflush(FILE* f) { return std::fflush(f); }
@@ -1034,7 +1028,6 @@ const std::map<std::string, void*>& table() {
         F("api-ms-win-crt-filesystem-l1-1-0.dll", "_lock_file", c_lock_file),
         F("api-ms-win-crt-filesystem-l1-1-0.dll", "_unlock_file", c_unlock_file),
         F("kernel32.dll", "SwitchToThread", c_switch_to_thread),
-        F("kernel32.dll", "GetThreadId", c_get_thread_id),
         F("kernel32.dll", "InitOnceExecuteOnce", c_init_once),
         F("api-ms-win-crt-runtime-l1-1-0.dll", "_initterm", c_initterm), F("api-ms-win-crt-runtime-l1-1-0.dll", "_initterm_e", c_initterm_e),
         F("api-ms-win-crt-runtime-l1-1-0.dll", "_configure_narrow_argv", c_zero),
