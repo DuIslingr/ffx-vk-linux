@@ -53,6 +53,16 @@ bool readImage(Op op) {
            uint32_t(op) <= uint32_t(Op::OpImageRead);
 }
 
+// Cooperative-matrix numbers from the SPIR-V registry, spelled out: SPIR-V headers older than
+// the extensions have no names for them.
+constexpr uint32_t extConversions = 5429;   // CooperativeMatrixConversionsEXT
+constexpr uint32_t nvReductions = 5430;     // CooperativeMatrixReductionsNV
+constexpr uint32_t nvConversions = 5431;    // CooperativeMatrixConversionsNV
+constexpr uint32_t nvPerElement = 5432;     // CooperativeMatrixPerElementOperationsNV
+constexpr uint32_t nvTensorAddressing = 5433; // CooperativeMatrixTensorAddressingNV
+constexpr uint32_t nvBlockLoads = 5434;     // CooperativeMatrixBlockLoadsNV
+constexpr uint32_t nvTranspose = 5390;      // OpCooperativeMatrixTransposeNV
+
 ImageRewrite invalid(std::string message) {
     return {ImageRewriteStatus::Invalid, {}, std::move(message)};
 }
@@ -117,8 +127,6 @@ ImageRewrite rewriteHalfImageTypes(std::span<const uint32_t> code, bool driverCo
                ((i.op() == Op::OpStore || i.op() == Op::OpName) && deadImages.contains(i.words[1]));
     };
 
-    constexpr auto nvConversions = uint32_t(spv::Capability::CooperativeMatrixConversionsNV);
-    constexpr auto extConversions = uint32_t(spv::Capability::CooperativeMatrixConversionsEXT);
     constexpr std::string_view nvMatrix2 = "SPV_NV_cooperative_matrix2";
     constexpr char extMaintenance1[] = "SPV_EXT_cooperative_matrix_maintenance1";
     const auto hasExtension = [](const Instruction& i, std::string_view name) {
@@ -129,17 +137,10 @@ ImageRewrite rewriteHalfImageTypes(std::span<const uint32_t> code, bool driverCo
     const bool promoteConversions = cooperativeMatrixMaintenance1 && capabilities.contains(nvConversions) &&
         std::any_of(instructions.begin(), instructions.end(), [&](const auto& i) { return hasExtension(i, nvMatrix2); }) &&
         !std::any_of(instructions.begin(), instructions.end(), [](const auto& i) {
-            if (i.op() == Op::OpCooperativeMatrixTransposeNV) return true;
+            if (uint32_t(i.op()) == nvTranspose) return true;
             if (i.op() != Op::OpCapability) return false;
-            switch (static_cast<spv::Capability>(i.words[1])) {
-            case spv::Capability::CooperativeMatrixReductionsNV:
-            case spv::Capability::CooperativeMatrixPerElementOperationsNV:
-            case spv::Capability::CooperativeMatrixTensorAddressingNV:
-            case spv::Capability::CooperativeMatrixBlockLoadsNV:
-                return true;
-            default:
-                return false;
-            }
+            return i.words[1] == nvReductions || i.words[1] == nvPerElement ||
+                   i.words[1] == nvTensorAddressing || i.words[1] == nvBlockLoads;
         });
     const bool hasExtMaintenance1 = promoteConversions && std::any_of(instructions.begin(), instructions.end(),
         [&](const auto& i) { return hasExtension(i, extMaintenance1); });

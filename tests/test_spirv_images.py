@@ -97,6 +97,12 @@ def shader(extra_float=True, duplicate=False):
     return text.replace("TARGET_TYPES", "%target = OpVariable %halfptr UniformConstant").replace("TARGET_IMAGE", "%halfimage").replace("TARGET_TEXEL", "%arithmetic")
 
 
+def knows(capability, source, output):
+    """Whether the installed spirv-as is new enough to have this capability."""
+    source.write_text(f"OpCapability {capability}\n")
+    return subprocess.run(["spirv-as", str(source), "-o", str(output)], capture_output=True).returncode == 0
+
+
 def main():
     executable = pathlib.Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix="ffx-spirv-") as folder:
@@ -174,26 +180,32 @@ def main():
         assert again.read_bytes() == output.read_bytes()
         print("PASS write-only function image variable is removed")
 
-        source.write_text(MATRIX_SHADER)
-        run("spirv-as", "--target-env", "spv1.6", str(source), "-o", str(original))
-        run(str(executable), str(original), str(output), "--driver")
-        assert output.read_bytes() == original.read_bytes()
-        run(str(executable), str(original), str(output), "--maintenance1")
-        run("spirv-val", "--target-env", "vulkan1.3", str(output))
-        disassembly = run("spirv-dis", str(output)).stdout
-        assert "OpCapability CooperativeMatrixConversionsEXT" in disassembly
-        assert 'OpExtension "SPV_EXT_cooperative_matrix_maintenance1"' in disassembly
-        assert "SPV_NV_cooperative_matrix2" not in disassembly
-        assert "OpConvertSToF" in disassembly
-        run(str(executable), str(output), str(again), "--maintenance1")
-        assert again.read_bytes() == output.read_bytes()
+        if knows("CooperativeMatrixConversionsNV", source, again):
+            source.write_text(MATRIX_SHADER)
+            run("spirv-as", "--target-env", "spv1.6", str(source), "-o", str(original))
+            run(str(executable), str(original), str(output), "--driver")
+            assert output.read_bytes() == original.read_bytes()
+            run(str(executable), str(original), str(output), "--maintenance1")
+            words = output.read_bytes()
+            assert struct.pack("<II", 2 << 16 | 17, 5429) in words  # OpCapability CooperativeMatrixConversionsEXT
+            assert b"SPV_EXT_cooperative_matrix_maintenance1\0" in words
+            assert b"SPV_NV_cooperative_matrix2" not in words
+            if knows("CooperativeMatrixConversionsEXT", source, again):
+                run("spirv-val", "--target-env", "vulkan1.3", str(output))
+                assert "OpConvertSToF" in run("spirv-dis", str(output)).stdout
+                run(str(executable), str(output), str(again), "--maintenance1")
+                assert again.read_bytes() == output.read_bytes()
+            else:
+                print("SKIP validating the promoted module: spirv-as predates cooperative_matrix_maintenance1")
 
-        nv_only = MATRIX_SHADER.replace("OpExtension", "OpCapability CooperativeMatrixBlockLoadsNV\nOpExtension", 1)
-        source.write_text(nv_only)
-        run("spirv-as", "--target-env", "spv1.6", str(source), "-o", str(original))
-        run(str(executable), str(original), str(output), "--maintenance1")
-        assert output.read_bytes() == original.read_bytes()
-        print("PASS cooperative matrix conversion promotion requires opt-in and preserves NV-only modules")
+            nv_only = MATRIX_SHADER.replace("OpExtension", "OpCapability CooperativeMatrixBlockLoadsNV\nOpExtension", 1)
+            source.write_text(nv_only)
+            run("spirv-as", "--target-env", "spv1.6", str(source), "-o", str(original))
+            run(str(executable), str(original), str(output), "--maintenance1")
+            assert output.read_bytes() == original.read_bytes()
+            print("PASS cooperative matrix conversion promotion requires opt-in and preserves NV-only modules")
+        else:
+            print("SKIP cooperative matrix conversions: spirv-as predates NV_cooperative_matrix2")
 
         # The driver postpass binds this recurrent-state resource to an RGBA8 UNORM
         # view despite declaring Rgba32f, and writes three-component color to RGBA
