@@ -30,6 +30,12 @@ add_library(ffx_vk_linux SHARED
     ${CMAKE_CURRENT_BINARY_DIR}/vk_thunks.inc)
 target_include_directories(ffx_vk_linux PUBLIC include third_party/ffx/api/include third_party/ffx/upscalers/include PRIVATE src ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(ffx_vk_linux PUBLIC Vulkan::Headers PRIVATE ${CMAKE_DL_LIBS} pthread OpenSSL::Crypto ${SPIRV_TOOLS_LIBRARY} PkgConfig::DRM)
+get_filename_component(SPIRV_TOOLS_FILENAME "${SPIRV_TOOLS_LIBRARY}" NAME)
+if(SPIRV_TOOLS_FILENAME MATCHES "\\.a$")
+    # Hosts such as FE3H load shaderc, which can export an older SPIRV-Tools C API.
+    # Keep the bridge's archived parser symbols private to avoid ELF interposition.
+    target_link_options(ffx_vk_linux PRIVATE "LINKER:--exclude-libs,${SPIRV_TOOLS_FILENAME}")
+endif()
 set_target_properties(ffx_vk_linux PROPERTIES CXX_VISIBILITY_PRESET hidden)
 target_compile_options(ffx_vk_linux PRIVATE -Wall -Wno-attributes -Wno-deprecated-declarations)
 

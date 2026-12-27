@@ -14,7 +14,10 @@ int main(int argc, char** argv) {
     if (bytes.size() % sizeof(uint32_t)) return 2;
     std::vector<uint32_t> words(bytes.size() / sizeof(uint32_t));
     std::memcpy(words.data(), bytes.data(), bytes.size());
-    auto rewritten = ffxvk::rewriteHalfImageTypes(words, argc == 4 && std::strcmp(argv[3], "--driver") == 0);
+    const bool maintenance = argc == 4 && std::strcmp(argv[3], "--maintenance1") == 0;
+    const bool fsr3 = argc == 4 && std::strcmp(argv[3], "--fsr3") == 0;
+    const bool driver = maintenance || fsr3 || (argc == 4 && std::strcmp(argv[3], "--driver") == 0);
+    auto rewritten = ffxvk::rewriteHalfImageTypes(words, driver, maintenance, fsr3);
     if (rewritten.status == ffxvk::ImageRewriteStatus::Invalid) {
         std::fprintf(stderr, "%s\n", rewritten.error.c_str());
         return 1;

@@ -282,10 +282,36 @@ __attribute__((ms_abi)) VkResult msCreateImage(VkDevice device, const VkImageCre
     return r_vkCreateImage(device, info, allocator, out);
 }
 
+bool supportsFsr3Formatless() {
+    const char* enabled = std::getenv("FFXVK_FSR3_FORMATLESS");
+    if (upscalerMajor != 3 || !upscalerDevice || !enabled || std::strcmp(enabled, "1") != 0) return false;
+    static const auto get = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties2>(
+        dlsym(libvulkan(), "vkGetPhysicalDeviceFormatProperties2"));
+    if (!get) return false;
+    constexpr VkFormat formats[] = {
+        VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT,
+    };
+    constexpr VkFormatFeatureFlags2 required =
+        VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT | VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+    for (VkFormat format : formats) {
+        VkFormatProperties3 flags{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+        VkFormatProperties2 properties{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &flags};
+        get(upscalerDevice, format, &properties);
+        if ((flags.optimalTilingFeatures & required) != required) return false;
+    }
+    return true;
+}
+
 __attribute__((ms_abi)) VkResult msCreateShaderModule(VkDevice device,
         const VkShaderModuleCreateInfo* info, const VkAllocationCallbacks* allocator, VkShaderModule* out) {
     if (!info || !info->pCode || info->codeSize % sizeof(uint32_t)) return VK_ERROR_INVALID_SHADER_NV;
-    auto rewritten = rewriteHalfImageTypes({info->pCode, info->codeSize / sizeof(uint32_t)}, true);
+    // The host opts in after enabling cooperativeMatrixConversions on the logical device.
+    const char* maintenance = std::getenv("FFXVK_COOPMAT_MAINTENANCE1");
+    auto rewritten = rewriteHalfImageTypes({info->pCode, info->codeSize / sizeof(uint32_t)}, true,
+                                           maintenance && std::strcmp(maintenance, "1") == 0,
+                                           supportsFsr3Formatless());
     if (rewritten.status == ImageRewriteStatus::Invalid) {
         std::fprintf(stderr, "ffx-vk-linux: shader normalization failed: %s\n", rewritten.error.c_str());
         return VK_ERROR_INVALID_SHADER_NV;
