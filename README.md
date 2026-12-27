@@ -98,6 +98,24 @@ without format, compute shader derivatives, and AMD coherent memory where
 advertised. Applications must enable the features their provider uses on the
 logical device; the bridge cannot change an already-created device.
 
+Two shader rewrites need device features the bridge cannot see from the DLL's calls, so
+the application asks for them. Both are off by default; set the variable to `1` (in the
+environment, or with `setenv`) after creating the device and before the first
+`ffxCreateContext`:
+
+- **`FFXVK_COOPMAT_MAINTENANCE1=1`** (FSR 4 on RDNA 4): the SDK's cooperative-matrix shaders
+  declare NVIDIA's `SPV_NV_cooperative_matrix2` for their matrix conversions. This declares
+  `SPV_EXT_cooperative_matrix_maintenance1` instead. Enable
+  `VK_EXT_cooperative_matrix_maintenance1` with `cooperativeMatrixConversions` first,
+  beside the `VK_KHR_cooperative_matrix` and `VK_EXT_shader_float8` features those shaders
+  use. `ffxquery` sets it itself where the device has the feature, if it was built with
+  Vulkan headers 1.4.359 or later.
+- **`FFXVK_FSR3_FORMATLESS=1`** (FSR 3): FSR 3.1.6 declares storage images with formats
+  other than their views', which the validation layers report as undefined values. This
+  declares them without a format. Enable `shaderStorageImageReadWithoutFormat` and
+  `shaderStorageImageWriteWithoutFormat` first. It does nothing where the GPU lacks
+  formatless access to FSR 3's formats. It does not cover FSR 2.3.4.
+
 ## Performance on RADV
 
 Some choices of AMD's Vulkan code cost a lot on RADV, and the bridge changes them in

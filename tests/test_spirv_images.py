@@ -47,6 +47,36 @@ OpFunctionEnd
 """
 
 
+MATRIX_SHADER = """
+OpCapability Shader
+OpCapability VulkanMemoryModel
+OpCapability CooperativeMatrixKHR
+OpCapability CooperativeMatrixConversionsNV
+OpExtension "SPV_KHR_cooperative_matrix"
+OpExtension "SPV_NV_cooperative_matrix2"
+OpMemoryModel Logical Vulkan
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 32 1 1
+%void = OpTypeVoid
+%function = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%int = OpTypeInt 32 1
+%float = OpTypeFloat 32
+%matrix_b = OpConstant %uint 1
+%accumulator = OpConstant %uint 2
+%subgroup = OpConstant %uint 3
+%size = OpConstant %uint 16
+%input_type = OpTypeCooperativeMatrixKHR %int %subgroup %size %size %matrix_b
+%output_type = OpTypeCooperativeMatrixKHR %float %subgroup %size %size %accumulator
+%input = OpUndef %input_type
+%main = OpFunction %void None %function
+%entry = OpLabel
+%converted = OpConvertSToF %output_type %input
+OpReturn
+OpFunctionEnd
+"""
+
+
 def run(*args, success=True):
     result = subprocess.run(args, text=True, capture_output=True)
     assert (result.returncode == 0) == success, (args, result.stdout, result.stderr)
@@ -65,6 +95,12 @@ def shader(extra_float=True, duplicate=False):
         # Half texels are intentionally converted by the adapter at this boundary.
         return text.replace("TARGET_IMAGE", "%floatimage").replace("TARGET_TEXEL", "%arithmetic")
     return text.replace("TARGET_TYPES", "%target = OpVariable %halfptr UniformConstant").replace("TARGET_IMAGE", "%halfimage").replace("TARGET_TEXEL", "%arithmetic")
+
+
+def knows(capability, source, output):
+    """Whether the installed spirv-as is new enough to have this capability."""
+    source.write_text(f"OpCapability {capability}\n")
+    return subprocess.run(["spirv-as", str(source), "-o", str(output)], capture_output=True).returncode == 0
 
 
 def main():
@@ -112,6 +148,64 @@ def main():
         run(str(executable), str(original), str(output))
         assert original.read_bytes() == output.read_bytes()
         print("PASS valid image shader is unchanged")
+
+        fsr3 = valid.replace("Rgba16f", "Rgba32f").replace(
+            "OpDecorate %source DescriptorSet 0",
+            'OpName %target "rw_upscaled_output"\nOpDecorate %source DescriptorSet 0',
+        )
+        source.write_text(fsr3)
+        run("spirv-as", "--target-env", "spv1.5", str(source), "-o", str(original))
+        run(str(executable), str(original), str(output), "--driver")
+        assert original.read_bytes() == output.read_bytes()
+        run(str(executable), str(original), str(output), "--fsr3")
+        run("spirv-val", "--target-env", "vulkan1.2", str(output))
+        disassembly = run("spirv-dis", str(output)).stdout
+        assert "OpTypeImage %float 2D 0 0 0 2 Unknown" in disassembly
+        assert "OpCapability StorageImageReadWithoutFormat" in disassembly
+        assert "OpCapability StorageImageWriteWithoutFormat" in disassembly
+        run(str(executable), str(output), str(again), "--fsr3")
+        assert again.read_bytes() == output.read_bytes()
+        print("PASS FSR 3 output uses formatless access with its shared image type")
+
+        dead_local = valid.replace("%main = OpFunction", "%localptr = OpTypePointer Function %halfimage\n%main = OpFunction")
+        dead_local = dead_local.replace("%entry = OpLabel", "%entry = OpLabel\n%dead = OpVariable %localptr Function")
+        dead_local = dead_local.replace("%texel =", "OpStore %dead %input\n%texel =")
+        source.write_text(dead_local)
+        run("spirv-as", "--target-env", "spv1.5", str(source), "-o", str(original))
+        run("spirv-val", "--target-env", "vulkan1.2", str(original), success=False)
+        run(str(executable), str(original), str(output), "--driver")
+        run("spirv-val", "--target-env", "vulkan1.2", str(output))
+        assert "OpStore" not in run("spirv-dis", str(output)).stdout
+        run(str(executable), str(output), str(again), "--driver")
+        assert again.read_bytes() == output.read_bytes()
+        print("PASS write-only function image variable is removed")
+
+        if knows("CooperativeMatrixConversionsNV", source, again):
+            source.write_text(MATRIX_SHADER)
+            run("spirv-as", "--target-env", "spv1.6", str(source), "-o", str(original))
+            run(str(executable), str(original), str(output), "--driver")
+            assert output.read_bytes() == original.read_bytes()
+            run(str(executable), str(original), str(output), "--maintenance1")
+            words = output.read_bytes()
+            assert struct.pack("<II", 2 << 16 | 17, 5429) in words  # OpCapability CooperativeMatrixConversionsEXT
+            assert b"SPV_EXT_cooperative_matrix_maintenance1\0" in words
+            assert b"SPV_NV_cooperative_matrix2" not in words
+            if knows("CooperativeMatrixConversionsEXT", source, again):
+                run("spirv-val", "--target-env", "vulkan1.3", str(output))
+                assert "OpConvertSToF" in run("spirv-dis", str(output)).stdout
+                run(str(executable), str(output), str(again), "--maintenance1")
+                assert again.read_bytes() == output.read_bytes()
+            else:
+                print("SKIP validating the promoted module: spirv-as predates cooperative_matrix_maintenance1")
+
+            nv_only = MATRIX_SHADER.replace("OpExtension", "OpCapability CooperativeMatrixBlockLoadsNV\nOpExtension", 1)
+            source.write_text(nv_only)
+            run("spirv-as", "--target-env", "spv1.6", str(source), "-o", str(original))
+            run(str(executable), str(original), str(output), "--maintenance1")
+            assert output.read_bytes() == original.read_bytes()
+            print("PASS cooperative matrix conversion promotion requires opt-in and preserves NV-only modules")
+        else:
+            print("SKIP cooperative matrix conversions: spirv-as predates NV_cooperative_matrix2")
 
         # The driver postpass binds this recurrent-state resource to an RGBA8 UNORM
         # view despite declaring Rgba32f, and writes three-component color to RGBA

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cwchar>
 #include <string>
@@ -131,7 +132,50 @@ int main(int argc, char** argv) {
         extensions.push_back(VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME);
         coherent.pNext = f13.pNext; f13.pNext = &coherent;
     }
+    // (Vulkan headers older than these two extensions: the probe is built without them)
+    bool float8 = false, float8Matrix = false, useMaintenance = false;
+#ifdef VK_EXT_shader_float8
+    VkPhysicalDeviceShaderFloat8FeaturesEXT float8Features{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT};
+#endif
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR matrix{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+    if (supports(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
+        extensions.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+        matrix.pNext = f13.pNext;
+        f13.pNext = &matrix;
+    }
+#ifdef VK_EXT_shader_float8
+    if (supports(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME)) {
+        extensions.push_back(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
+        float8Features.pNext = f13.pNext;
+        f13.pNext = &float8Features;
+    }
+#endif
+#ifdef VK_EXT_cooperative_matrix_maintenance1
+    VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT maintenance{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_MAINTENANCE_1_FEATURES_EXT};
+    const bool hasMaintenance = supports(VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME);
+    if (hasMaintenance) {
+        maintenance.pNext = f13.pNext;
+        f13.pNext = &maintenance;
+    }
+#endif
     vkGetPhysicalDeviceFeatures2(gpu, &feats);
+#ifdef VK_EXT_shader_float8
+    float8 = float8Features.shaderFloat8; float8Matrix = float8Features.shaderFloat8CooperativeMatrix;
+#endif
+#ifdef VK_EXT_cooperative_matrix_maintenance1
+    useMaintenance = hasMaintenance && maintenance.cooperativeMatrixConversions;
+    if (useMaintenance) {
+        extensions.push_back(VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME);
+    } else if (hasMaintenance) {
+        f13.pNext = maintenance.pNext;
+    }
+#endif
+    std::printf("Device features: cooperativeMatrix=%u shaderFloat8=%u shaderFloat8CooperativeMatrix=%u cooperativeMatrixMaintenance1Conversions=%u\n",
+                matrix.cooperativeMatrix, unsigned(float8), unsigned(float8Matrix),
+                unsigned(useMaintenance));
     float priority = 1;
     VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     q.queueFamilyIndex = family; q.queueCount = 1; q.pQueuePriorities = &priority;
@@ -140,6 +184,10 @@ int main(int argc, char** argv) {
     dci.enabledExtensionCount = uint32_t(extensions.size()); dci.ppEnabledExtensionNames = extensions.data();
     if (VkResult r = vkCreateDevice(gpu, &dci, nullptr, &vk.device); r != VK_SUCCESS) {
         std::fprintf(stderr, "no device (%d)\n", r); return 1;
+    }
+    if (setenv("FFXVK_COOPMAT_MAINTENANCE1", useMaintenance ? "1" : "0", 1) != 0) {
+        std::perror("setenv FFXVK_COOPMAT_MAINTENANCE1");
+        return 1;
     }
     if (ffxvkLoad(directory) != 0) { std::fprintf(stderr, "ffxvkLoad: %s\n", ffxvkError()); return 1; }
     std::printf("AMD's DLL loaded\n");
